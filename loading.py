@@ -53,14 +53,14 @@ def krea2_dit_config() -> SingleMMDiTConfig:
     )
 
 
-def resolve_dit_weights(dit_repo: str, dit_file: str) -> str:
+def resolve_dit_weights(dit_repo: str, dit_file: str, *, local_files_only=False) -> str:
     """Resolve the DiT weights to a local path (local dir/file or HF repo via the local cache)."""
     local = os.path.join(dit_repo, dit_file)
     if os.path.isfile(local):
         return local
     if os.path.isfile(dit_repo):
         return dit_repo
-    return hf_hub_download(dit_repo, dit_file)
+    return hf_hub_download(dit_repo, dit_file, local_files_only=local_files_only)
 
 
 def build_dit(cfg, device, dtype, *, load_weights: bool = True, train: bool = False) -> SingleStreamDiT:
@@ -68,7 +68,7 @@ def build_dit(cfg, device, dtype, *, load_weights: bool = True, train: bool = Fa
     with torch.device("meta"):
         dit = SingleStreamDiT(krea2_dit_config())
     if load_weights:
-        path = resolve_dit_weights(cfg.paths.dit_repo, cfg.paths.dit_file)
+        path = resolve_dit_weights(cfg.paths.dit_repo, cfg.paths.dit_file, local_files_only=cfg.runtime.hf_offline)
         dit.load_state_dict(load_file(path), strict=True, assign=True)
         dit = dit.to(device=device, dtype=dtype)
     else:
@@ -101,5 +101,47 @@ def build_encoder(cfg, device, dtype, *, train: bool = False) -> Qwen3VLConditio
 
 def build_vae(cfg, device, dtype) -> QwenAutoencoder:
     """Build the frozen AutoencoderKLQwenImage wrapper (encode for precache, decode for previews)."""
-    vae = QwenAutoencoder()
+    vae = QwenAutoencoder(cfg.paths.vae_id, local_files_only=cfg.runtime.hf_offline)
     return vae.to(device=device, dtype=dtype).eval().requires_grad_(False)
+
+
+def add_inference_options(ap):
+    ap.add_argument("--preset", choices=("raw", "turbo"))
+    ap.add_argument("--te-ckpt")
+    ap.add_argument("--te-lora")
+    ap.add_argument("--te-lora-scale", type=float, default=1.0)
+    ap.add_argument("--base", help="DiT repo, directory or checkpoint file")
+    ap.add_argument("--base-file")
+    ap.add_argument("--steps", type=int)
+    ap.add_argument("--guidance", type=float, help="0 disables CFG")
+    ap.add_argument("--mu", type=float, help="fixed timestep shift")
+
+
+def apply_preset(cfg, args):
+    steps, guidance = 28, 4.5
+    if args.preset:
+        name = args.preset
+        cfg.paths.dit_repo = os.getenv("OSS_" + name.upper()) or f"krea/Krea-2-{name.title()}"
+        cfg.paths.dit_file = f"{name}.safetensors"
+        if name == "turbo":
+            steps, guidance = 8, 0.0
+            if args.mu is None:
+                args.mu = 1.15
+        else:
+            steps, guidance = 52, 3.5
+    if args.base:
+        cfg.paths.dit_repo = args.base
+    if args.base_file:
+        cfg.paths.dit_file = args.base_file
+    if args.steps is None:
+        args.steps = steps
+    if args.guidance is None:
+        args.guidance = guidance
+
+
+def apply_te_weights(encoder, args):
+    if args.te_ckpt:
+        encoder.qwen.load_state_dict(load_file(args.te_ckpt), strict=True)
+    if args.te_lora:
+        from lora import load_lora
+        load_lora(encoder.qwen, args.te_lora, text_encoder=True, scale=args.te_lora_scale)

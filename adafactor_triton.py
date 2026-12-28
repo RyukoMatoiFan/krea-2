@@ -24,18 +24,28 @@ represent is negligible.
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
+try:
+    import triton
+    import triton.language as tl
+    from triton import jit
+except ModuleNotFoundError as exc:
+    if exc.name != "triton":
+        raise
+    triton = None
+
+    def jit(fn):
+        return fn  # CPU tensors use the eager fallback below.
+
 from torch import Tensor
 from torch.optim import AdamW
 
-from fused_adamw import step_adafactor_parameter
+from fused_adamw import advance_step, load_fused_state_dict, step_adafactor_parameter, update_moment
 
 EPS1, EPS2 = 1e-30, 1e-3
 CLIP_THRESHOLD, DECAY_RATE = 1.0, 0.8
 
 
-@triton.jit
+@jit
 def _rowcol_sumsq_kernel(g_ptr, row_ptr, col_ptr, M, N, stride_m, stride_n,
                          BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     """Accumulate per-row and per-column sums of g^2 in one pass over the gradient."""
@@ -50,7 +60,7 @@ def _rowcol_sumsq_kernel(g_ptr, row_ptr, col_ptr, M, N, stride_m, stride_n,
     tl.atomic_add(col_ptr + offs_n, tl.sum(g2, axis=0), mask=mask_n)
 
 
-@triton.jit
+@jit
 def _reduce_kernel(g_ptr, p_ptr, r_ptr, c_ptr, upd2_ptr, p2_ptr, M, N, stride_m, stride_n,
                    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     """Second pass: sum(upd^2) for the RMS clip and sum(p^2) for the parameter-scaled LR.
@@ -72,8 +82,8 @@ def _reduce_kernel(g_ptr, p_ptr, r_ptr, c_ptr, upd2_ptr, p2_ptr, M, N, stride_m,
     tl.atomic_add(p2_ptr, tl.sum(tl.where(mask, p * p, 0.0)))
 
 
-@triton.jit
-def _apply_kernel(g_ptr, p_ptr, r_ptr, c_ptr, clip_ptr, lrt_ptr, wd_scale, seed,
+@jit
+def _apply_kernel(g_ptr, p_ptr, r_ptr, c_ptr, clip_ptr, lrt_ptr, valid_ptr, wd_scale, seed,
                   M, N, stride_m, stride_n, STOCHASTIC: tl.constexpr,
                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     """Third pass: recompute upd, form the delta, apply it to the bf16 weight in place.
@@ -104,7 +114,10 @@ def _apply_kernel(g_ptr, p_ptr, r_ptr, c_ptr, clip_ptr, lrt_ptr, wd_scale, seed,
         # The cast back to int32 is required: masking with 0xFFFF makes the result unsigned, and
         # Triton refuses to combine an unsigned tensor with the negative truncation mask.
         noise = (tl.randint(seed, off) & 0xFFFF).to(tl.int32)
-        out = ((bits + noise) & -65536).to(tl.float32, bitcast=True)
+        rounded = ((bits + noise) & -65536).to(tl.float32, bitcast=True)
+        out = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, out, rounded)
+    if valid_ptr is not None:
+        mask = mask & tl.load(valid_ptr)
     tl.store(p_ptr + off, out.to(p_ptr.dtype.element_ty), mask=mask)
 
 
@@ -149,7 +162,7 @@ def _verify_atomics(device) -> None:
 @torch.no_grad()
 def triton_adafactor_step(p: Tensor, g: Tensor, row: Tensor, col: Tensor, *,
                           beta2t: float, lr: float, wd: float, stochastic: bool,
-                          seed: int, block_m: int = 32, block_n: int = 128) -> None:
+                          seed: int, block_m: int = 32, block_n: int = 128, valid=None) -> None:
     """One Adafactor step for a 2D parameter, in place. ``g`` may be bf16 (never upcast in bulk)."""
     _verify_atomics(p.device)
     M, N = p.shape
@@ -161,8 +174,8 @@ def triton_adafactor_step(p: Tensor, g: Tensor, row: Tensor, col: Tensor, *,
     _rowcol_sumsq_kernel[grid](g, row_sum, col_sum, M, N, sm, sn,
                                BLOCK_M=block_m, BLOCK_N=block_n)
     # State update and the row/column factors are tiny (M+N elements) -- eager is fine here.
-    row.mul_(beta2t).add_(row_sum / N + EPS1, alpha=1.0 - beta2t)
-    col.mul_(beta2t).add_(col_sum / M + EPS1, alpha=1.0 - beta2t)
+    update_moment(row, row_sum / N + EPS1, beta2t, valid)
+    update_moment(col, col_sum / M + EPS1, beta2t, valid)
     r_factor = (row / row.mean()).rsqrt()
     c_factor = col.rsqrt()
 
@@ -177,13 +190,13 @@ def triton_adafactor_step(p: Tensor, g: Tensor, row: Tensor, col: Tensor, *,
     p_rms = (p2 / n_el).sqrt()
     lrt = lr * torch.clamp(p_rms, min=EPS2)
 
-    _apply_kernel[grid](g, p, r_factor, c_factor, clip, lrt, lr * wd, seed, M, N, sm, sn,
+    _apply_kernel[grid](g, p, r_factor, c_factor, clip, lrt, valid, lr * wd, seed, M, N, sm, sn,
                         STOCHASTIC=bool(stochastic and p.dtype == torch.bfloat16),
                         BLOCK_M=block_m, BLOCK_N=block_n)
 
 
 @torch.no_grad()
-def step_adafactor_parameter_triton(self, p: Tensor, group: dict, i: int) -> None:
+def step_adafactor_parameter_triton(self, p: Tensor, group: dict, i: int, *, valid=None) -> None:
     """Drop-in for ``fused_adamw.step_adafactor_parameter``; 2D params take the Triton path."""
     if p.grad is None:
         return
@@ -191,20 +204,22 @@ def step_adafactor_parameter_triton(self, p: Tensor, group: dict, i: int) -> Non
         raise RuntimeError("Adafactor does not support sparse gradients")
     if (p.dim() != 2 or group.get("maximize") or not p.is_cuda
             or not p.is_contiguous() or not p.grad.is_contiguous()):
-        step_adafactor_parameter(self, p, group, i)
+        step_adafactor_parameter(self, p, group, i, valid=valid)
         return
 
+    if triton is None:
+        raise RuntimeError("The CUDA Adafactor Triton kernel requires triton")
     state = self.state[p]
     if len(state) == 0:
-        state["step"] = 0
+        state["step"] = torch.zeros((), device=p.device) if valid is not None else 0
         state["exp_avg_sq_row"] = torch.zeros(p.shape[0], device=p.device, dtype=torch.float32)
         state["exp_avg_sq_col"] = torch.zeros(p.shape[1], device=p.device, dtype=torch.float32)
-    state["step"] += 1
+    step = advance_step(state, p, valid)
     self._sr_seed = getattr(self, "_sr_seed", 0) + 1
 
     triton_adafactor_step(
         p, p.grad, state["exp_avg_sq_row"], state["exp_avg_sq_col"],
-        beta2t=1.0 - state["step"] ** (-DECAY_RATE), lr=group["lr"],
+        valid=valid, beta2t=1.0 - step ** (-DECAY_RATE), lr=group["lr"],
         wd=float(group.get("weight_decay") or 0.0),
         stochastic=getattr(self, "stochastic_rounding", False), seed=self._sr_seed)
 
@@ -216,5 +231,11 @@ def build_triton_adafactor(params, lr: float, *, weight_decay: float = 0.0,
     opt.stochastic_rounding = stochastic_rounding
     opt.offload_states = False
     opt._sr_seed = 0
+
+    def save_seed(optimizer, state):
+        state["_sr_seed"] = optimizer._sr_seed
+
+    opt.register_state_dict_post_hook(save_seed)
+    opt.load_state_dict = load_fused_state_dict.__get__(opt, AdamW)
     opt.step_parameter = step_adafactor_parameter_triton.__get__(opt, AdamW)
     return opt

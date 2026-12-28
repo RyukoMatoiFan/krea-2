@@ -23,6 +23,7 @@ import random
 import re
 import shutil
 import signal
+from dataclasses import replace
 import time
 
 import torch
@@ -43,6 +44,7 @@ from training_utils import (
     build_lr_scheduler,
     compute_val_loss,
     is_finite_loss,
+    decay_groups,
     load_resume_state,
     reference_delta_loss_mask,
     save_resume_state,
@@ -208,7 +210,7 @@ def index_caches(cache_dir, n_eval, train_list="", eval_list=""):
         st = os.stat(p)
         rec = bindex.get(name)
         if not rec or rec[2] != st.st_size:
-            d = torch.load(p, map_location="cpu", weights_only=False)
+            d = torch.load(p, map_location="cpu", weights_only=True)
             rec = [int(d["grid_h"]), int(d["grid_w"]), st.st_size]
             bindex[name] = rec
             dirty = True
@@ -250,14 +252,14 @@ _PRELOAD: dict = {}
 
 def load_sample(path, device):
     d = _PRELOAD.get(path)
-    return d if d is not None else torch.load(path, map_location="cpu", weights_only=False)
+    return d if d is not None else torch.load(path, map_location="cpu", weights_only=True)
 
 
 def preload_all(paths) -> int:
     """Preload the given cache payloads into RAM (used when ``optim.preload_caches``)."""
     for p in set(paths):
         if p not in _PRELOAD:
-            _PRELOAD[p] = torch.load(p, map_location="cpu", weights_only=False)
+            _PRELOAD[p] = torch.load(p, map_location="cpu", weights_only=True)
     return len(_PRELOAD)
 
 
@@ -295,7 +297,7 @@ def save_ckpt(model, ckpt_dir, tag, step, keep_last, *, prefix="dit", extra_meta
     return out
 
 
-def rotate_by_glob(pattern, keep_last):
+def rotate_by_glob(pattern, keep_last, *, suffix=None):
     """Delete all but the newest ``keep_last`` step-tagged files matching ``pattern``.
 
     Only ``*step<N>.*`` files are eligible; named tags (``final`` / ``interrupt*``) are
@@ -304,6 +306,8 @@ def rotate_by_glob(pattern, keep_last):
     import re
 
     files = sorted(p for p in glob.glob(pattern) if re.search(r"step\d+\.", os.path.basename(p)))
+    if suffix is not None:
+        files = [p for p in files if re.search(r"step\d+" + re.escape(suffix) + "$", p)]
     for old in (files[:-keep_last] if keep_last > 0 else files):
         try:
             os.remove(old)
@@ -355,15 +359,27 @@ def resolve_resume_marker(resume_from, ckpt_dir):
 # --------------------------------------------------------------------------- #
 # Preview (reuse the reference sampler)
 # --------------------------------------------------------------------------- #
-def render_previews(dit, vae, encoder, prompts, out_path, *, res, steps, guidance, seed):
+def _preview_runtime(dit, device, dtype):
+    if device is None or dtype is None:
+        param = next(dit.parameters())
+        if device is None:
+            device = param.device
+        if dtype is None:
+            dtype = param.dtype if param.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.bfloat16
+    return device, dtype
+
+
+def render_previews(dit, vae, encoder, prompts, out_path, *, res, steps, guidance, seed,
+                    device=None, dtype=None):
     from PIL import Image
 
     from sampling import sample
 
+    device, dtype = _preview_runtime(dit, device, dtype)
     dit.eval()
     try:
         imgs = sample(dit, vae, encoder, prompts, width=res, height=res,
-                      steps=steps, guidance=guidance, seed=seed)
+                      steps=steps, guidance=guidance, seed=seed, device=device, dtype=dtype)
         cols = min(4, len(imgs))
         rows = (len(imgs) + cols - 1) // cols
         tw = imgs[0].width
@@ -375,7 +391,8 @@ def render_previews(dit, vae, encoder, prompts, out_path, *, res, steps, guidanc
         sheet.save(out_path)
     finally:
         dit.train()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 def _montage_refs(refs, res):
@@ -404,7 +421,7 @@ def _montage_refs(refs, res):
 
 def render_edit_previews(dit, vae, encoder, examples, out_path, *, res, steps, guidance, seed,
                          vlm_cond=False, vlm_image_size=384, edit_ref_geometry="square",
-                         fit_ref_crop_tolerance=0.08):
+                         fit_ref_crop_tolerance=0.08, device=None, dtype=None):
     """Edit contact-sheet: one row per example, columns [ref(s) | model edit | target (if given)].
 
     ``examples`` = list of {"instruction": str, "tgt": path?} plus EITHER "src" (single-reference edit)
@@ -417,13 +434,14 @@ def render_edit_previews(dit, vae, encoder, examples, out_path, *, res, steps, g
 
     from sample_edit import edit_sample
 
+    device, dtype = _preview_runtime(dit, device, dtype)
     dit.eval()
     try:
         rows = []
         for ex in examples:
             ref_paths = ex.get("refs") or ([ex["src"]] if ex.get("src") else [])
             refs = [Image.open(p).convert("RGB") for p in ref_paths]
-            edited = edit_sample(dit, vae, encoder, ex["instruction"], refs,
+            edited = edit_sample(dit, vae, encoder, ex["instruction"], refs, device=device, dtype=dtype,
                                  width=res, height=res, steps=steps, guidance=guidance, seed=seed,
                                  vlm_cond=vlm_cond, vlm_image_size=vlm_image_size,
                                  edit_ref_geometry=edit_ref_geometry,
@@ -453,7 +471,8 @@ def render_edit_previews(dit, vae, encoder, examples, out_path, *, res, steps, g
             json.dump({"mode": "edit", "cols": ncol}, lf)
     finally:
         dit.train()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 # Text length is rounded up to this multiple rather than trimmed exactly. An exact trim gives every
@@ -547,6 +566,34 @@ def slice_base_tiles(sheet_path, base_root, n):
 # --------------------------------------------------------------------------- #
 # Training
 # --------------------------------------------------------------------------- #
+def update_parameter(opt, p, group, device, clip, guard, totals, skipped, factor=1.0):
+    """Apply one gradient on the compute device, even if its block is parked."""
+    if p.grad is None:
+        return
+    parked = p.device
+    if parked != totals[group["name"]].device:
+        p.data = p.data.to(device)
+    if p.grad.device != p.device:
+        p.grad.data = p.grad.data.to(device)
+    grad = p.grad
+    if factor != 1.0:
+        grad.mul_(factor)
+    gn = torch.linalg.vector_norm(grad, dtype=torch.float32)
+    valid = torch.isfinite(gn) if guard else None
+    if guard:
+        skipped["n"].add_(~valid)
+        gn = torch.where(valid, gn, 0.0)
+    totals[group["name"]].add_(gn.square())
+    if clip > 0:
+        grad.mul_((clip / (gn + 1e-6)).clamp_max(1.0))
+    opt.step_parameter(p, group, 0, valid=valid)
+    # LambdaLR normally records this via the wrapper on step(), bypassed by fused updates.
+    opt._opt_called = True
+    p.grad = None
+    if p.device != parked:
+        p.data = p.data.to(parked)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=None)
@@ -721,7 +768,7 @@ def main():
         try:
             if edit_examples:
                 render_edit_previews(dit, vae, preview_encoder, edit_examples, out,
-                                     res=cfg.data.resolution, steps=lg.sample_steps,
+                                     device=device, dtype=dtype, res=cfg.data.resolution, steps=lg.sample_steps,
                                      guidance=lg.sample_guidance, seed=cfg.runtime.seed,
                                      vlm_cond=cfg.data.edit_vlm_cond,
                                      vlm_image_size=cfg.data.vlm_image_size,
@@ -729,7 +776,7 @@ def main():
                                      fit_ref_crop_tolerance=cfg.data.fit_ref_crop_tolerance)
             else:
                 render_previews(dit, vae, preview_encoder, DEFAULT_PREVIEWS[: lg.sample_count], out,
-                                res=cfg.data.resolution, steps=lg.sample_steps,
+                                device=device, dtype=dtype, res=cfg.data.resolution, steps=lg.sample_steps,
                                 guidance=lg.sample_guidance, seed=cfg.runtime.seed)
         except Exception as e:
             print(f"[preview] {tag} failed (non-fatal): {type(e).__name__} {e}", flush=True)
@@ -744,9 +791,9 @@ def main():
 
     groups = []
     if o.train_dit:
-        groups.append({"params": [p for p in dit.parameters() if p.requires_grad], "lr": o.lr, "name": "dit"})
+        groups.extend(decay_groups(dit.parameters(), o.weight_decay, lr=o.lr, name="dit"))
     if train_te and encoder is not None:
-        groups.append({"params": [p for p in encoder.qwen.parameters() if p.requires_grad], "lr": te_lr, "name": "te"})
+        groups.extend(decay_groups(encoder.qwen.parameters(), o.weight_decay, lr=te_lr, name="te"))
     if not groups:
         raise SystemExit("nothing to train (train_dit=False and train_te=False)")
 
@@ -773,46 +820,27 @@ def main():
     # Per-step, per-group grad-norm accumulator (sum of per-param grad-norm^2 within a step).
     # Folded into the interval mean at each log flush -> per-group learning-signal metric
     # (e.g. te_grad_norm shows the jointly-trained TE is actually receiving/using gradient).
-    gstep = {"dit": 0.0, "te": 0.0}
+    gstep = {name: torch.zeros((), device=device) for name in ("dit", "te")}
     # Parameters whose gradient arrived non-finite and were therefore NOT updated this step. A
     # partial update is silent in the loss and shows only as a slightly lower grad-norm, so it is
     # counted explicitly and reported.
-    gskip = {"n": 0}
-    partial_streak = {"n": 0}
-    n_partial_steps = 0            # cumulative, reported in metrics
+    gskip = {"n": torch.zeros((), device=device, dtype=torch.long)}
+    partial_streak = torch.zeros_like(gskip["n"])
+    longest_streak = torch.zeros_like(partial_streak)
+    n_partial_steps = torch.zeros_like(partial_streak)            # cumulative, reported in metrics
     PARTIAL_STREAK_ABORT = 20      # consecutive partial-update steps tolerated before aborting
 
     # Fused per-parameter backward (accum==1): step + free each grad as it lands.
     fused = (o.accum == 1)
     if fused:
         for gidx, group in enumerate(opt.param_groups):
-            nm = group.get("name", "dit")           # captured as a str -> survives load_state_dict
             for p in group["params"]:
-                def _hook(param, gidx=gidx, nm=nm):
+                def _hook(param, gidx=gidx):
                     # Look up the LIVE group by index: load_state_dict (resume) swaps the group
                     # dicts, so a captured dict would carry a stale (frozen) LR. Indexing
                     # opt.param_groups keeps step_parameter on the scheduler-updated group.
                     g = opt.param_groups[gidx]
-                    if param.grad is None or not torch.isfinite(param.grad).all():
-                        # A finite scalar loss can still produce non-finite bf16 gradients for some
-                        # parameters. The fused update applies gradients as they arrive, so a later
-                        # non-finite gradient can make the logical step partial while the scheduler
-                        # advances normally.
-                        # True atomicity is impossible here (the fused backward frees each grad on
-                        # arrival, which is what keeps peak memory low), so instead: COUNT it, surface
-                        # it in metrics, and abort on a sustained problem rather than drift silently.
-                        gskip["n"] += 1
-                        gskip[nm] = gskip.get(nm, 0) + 1
-                        param.grad = None
-                        return
-                    # clip_grad_norm_ already returns the pre-clip norm -> capture it for free.
-                    if o.grad_clip:
-                        gn = torch.nn.utils.clip_grad_norm_(param, o.grad_clip)
-                    else:
-                        gn = param.grad.detach().norm()
-                    gstep[nm] += float(gn) ** 2
-                    opt.step_parameter(param, g, 0)
-                    param.grad = None
+                    update_parameter(opt, param, g, device, o.grad_clip, o.nan_guard, gstep, gskip)
                 p.register_post_accumulate_grad_hook(_hook)
 
     gen = torch.Generator(device=device).manual_seed(cfg.runtime.seed)
@@ -963,6 +991,8 @@ def main():
     _val_groups = validation_group_paths(
         eval_paths, cache_annotations, lambda path: load_sample(path, device))
 
+    val_flow = replace(fl, noise_offset=0.0, input_perturbation=0.0)
+
     def run_val(breakdown=None):
         # Put BOTH the DiT and the (live) text encoder in eval mode: val re-encodes captions through
         # the encoder, so a train-mode encoder would apply dropout and give a noisy, non-comparable
@@ -980,11 +1010,11 @@ def main():
             if refs is not None:
                 return edit_training_step(dit, z0=z0, refs=refs, ref_grids=ref_grids, context=ctx,
                                           text_mask=mask, grid_h=gh, grid_w=gw, schedule=vsched,
-                                          flow_cfg=fl, generator=g, cfg_dropout_prob=0.0,
+                                          flow_cfg=val_flow, generator=g, cfg_dropout_prob=0.0,
                                           ref_dropout_prob=0.0, t_override=t, disable_weighting=True,
                                           center_refs=center_refs)
             return t2i_training_step(dit, z0=z0, context=ctx, text_mask=mask, grid_h=gh, grid_w=gw,
-                                     schedule=vsched, flow_cfg=fl, generator=g, cfg_dropout_prob=0.0,
+                                     schedule=vsched, flow_cfg=val_flow, generator=g, cfg_dropout_prob=0.0,
                                      t_override=t, disable_weighting=True)
 
         with torch.no_grad():
@@ -1003,28 +1033,29 @@ def main():
     def checkpoint(step_n, *, tag=None):
         tag = tag or f"step{step_n:06d}"
         keep = max(1, int(lg.keep_last))
-        wpath = save_ckpt(dit, ckpt_dir, tag, step_n, keep_last=keep, prefix="dit",
-                          extra_meta={"run_digest": run_digest})
+        meta = {"step": str(step_n), "run_digest": run_digest}
+        wpath = (save_ckpt(dit, ckpt_dir, tag, step_n, keep_last=keep, prefix="dit",
+                           extra_meta=meta) if o.train_dit else None)
         te_path = None
         if train_te and encoder is not None:
             if te_adapters:      # TE-LoRA stores adapter tensors instead of full encoder weights
                 te_path = os.path.join(ckpt_dir, f"te_lora_{tag}.safetensors")
                 save_lora(te_adapters, te_path, rank=lc.te_rank or lc.rank,
                           alpha=lc.alpha or (lc.te_rank or lc.rank),
-                          metadata={"step": step_n}, key_prefix="text_encoder")
+                          metadata=meta, key_prefix="text_encoder")
                 rotate_by_glob(os.path.join(ckpt_dir, "te_lora_step*.safetensors"), keep)
             else:
-                te_path = save_ckpt(encoder.qwen, ckpt_dir, tag, step_n, keep_last=keep, prefix="te")
+                te_path = save_ckpt(encoder.qwen, ckpt_dir, tag, step_n, keep_last=keep, prefix="te", extra_meta=meta)
         spath = os.path.join(ckpt_dir, f"trainstate_{tag}.pt")
         save_resume_state(spath, step=step_n, optimizer=opt, scheduler=sched_lr, gen=gen, rng=rng, ema=ema)
         rotate_by_glob(os.path.join(ckpt_dir, "trainstate_step*.pt"), keep)
         epath = None
         if ema is not None:
             epath = os.path.join(ckpt_dir, f"dit_ema_{tag}.safetensors")
-            ema.write_safetensors(epath, dit.state_dict(), metadata={"step": str(step_n), "ema": "1"})
+            ema.write_safetensors(epath, dit.state_dict(), metadata={**meta, "ema": "1"})
             rotate_by_glob(os.path.join(ckpt_dir, "dit_ema_step*.safetensors"), keep)
-        write_resume_marker(ckpt_dir, step=step_n, weights=wpath, state=spath, ema=epath, te=te_path)
-        return wpath
+        write_resume_marker(ckpt_dir, step=step_n, weights=wpath or te_path, state=spath, ema=epath, te=te_path)
+        return wpath or te_path
 
     def save_best(tag):
         """Write a metric-protected checkpoint. Its filenames (``dit_best_step*``) live outside the
@@ -1042,6 +1073,8 @@ def main():
             return (os.path.join(ckpt_dir, f"{prefix}_{tag}.safetensors"),
                     os.path.join(ckpt_dir, f"{best_prefix}_{tag}.safetensors"))
 
+        step_n = int(tag.removeprefix("step"))
+        meta = {"step": str(step_n), "run_digest": run_digest}
         dit_src, dit_dst = paths("dit", "dit_best")
         te_src = te_dst = None
         if train_te and encoder is not None:
@@ -1051,7 +1084,7 @@ def main():
             ema_src, ema_dst = paths("dit_ema", "dit_ema_best")
 
         need = 0
-        if not os.path.exists(dit_src):
+        if o.train_dit and not os.path.exists(dit_src):
             need += sum(p.numel() * 2 for p in dit.parameters())     # bf16 serialization
         if te_src and not os.path.exists(te_src) and not te_adapters:
             need += sum(p.numel() * 2 for p in encoder.qwen.parameters())
@@ -1065,33 +1098,30 @@ def main():
             raise RuntimeError(f"insufficient disk for best checkpoint ({free / 1e9:.1f}GB free, "
                                f"~{need / 1e9:.1f}GB needed)")
 
-        linked = atomic_hardlink(dit_src, dit_dst)
-        if not linked:
-            save_ckpt(dit, ckpt_dir, tag, 0, keep_last=10 ** 6, prefix="dit_best")
+        linked = o.train_dit and atomic_hardlink(dit_src, dit_dst)
+        if o.train_dit and not linked:
+            save_ckpt(dit, ckpt_dir, tag, step_n, extra_meta=meta, keep_last=10 ** 6, prefix="dit_best")
         if train_te and encoder is not None:
             if atomic_hardlink(te_src, te_dst):
                 pass
             elif te_adapters:
                 save_lora(te_adapters, os.path.join(ckpt_dir, f"te_best_{tag}.safetensors"),
                           rank=lc.te_rank or lc.rank, alpha=lc.alpha or (lc.te_rank or lc.rank),
-                          key_prefix="text_encoder")
+                          metadata=meta, key_prefix="text_encoder")
             else:
-                save_ckpt(encoder.qwen, ckpt_dir, tag, 0, keep_last=10 ** 6, prefix="te_best")
+                save_ckpt(encoder.qwen, ckpt_dir, tag, step_n, extra_meta=meta, keep_last=10 ** 6, prefix="te_best")
         if ema is not None:
             if not atomic_hardlink(ema_src, ema_dst):
-                ema.write_safetensors(ema_dst, dit.state_dict(), metadata={"ema": "1"})
+                ema.write_safetensors(ema_dst, dit.state_dict(), metadata={**meta, "ema": "1"})
         if linked:
             print(f"[eval] best {tag}: reused regular checkpoint via hard link", flush=True)
 
     # ----- Graceful interrupt: save a FULL resumable checkpoint on signal, then exit -----
-    _state = {"step": 0}
+    stop_requested = False
 
     def _on_signal(signum, frame):
-        try:
-            if o.train_dit:
-                checkpoint(_state["step"], tag=f"interrupt{_state['step']:06d}")
-        finally:
-            os._exit(0)
+        nonlocal stop_requested
+        stop_requested = True
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
@@ -1115,7 +1145,8 @@ def main():
     if marker is not None:
         from safetensors.torch import load_file
 
-        dit.load_state_dict(load_file(marker["_weights_path"]), strict=True)
+        if o.train_dit:
+            dit.load_state_dict(load_file(marker["_weights_path"]), strict=True)
         if marker.get("_te_path") and encoder is not None:
             if te_adapters:      # TE-LoRA resume: restore adapter weights, base is already frozen
                 # Returns the count of adapters with NO saved weights (0 == clean load).
@@ -1129,9 +1160,14 @@ def main():
                 print(f"restored {len(te_adapters)} TE-LoRA adapters", flush=True)
             else:
                 encoder.qwen.load_state_dict(load_file(marker["_te_path"]), strict=False)
+        # Swapped parameters can be on CPU here. Restore factored states on the compute device.
         start_step = load_resume_state(marker["_state_path"], optimizer=opt, scheduler=sched_lr,
-                                       gen=gen, rng=rng, ema=ema, offload=o.offload_optimizer)
-        _state["step"] = start_step
+                                       gen=gen, rng=rng, ema=ema, offload=opt.offload_states)
+        if not opt.offload_states:
+            for state in opt.state.values():
+                for key, value in state.items():
+                    if isinstance(value, torch.Tensor):
+                        state[key] = value.to(device)
         print(f"RESUMED at step {start_step} from {os.path.basename(marker['_weights_path'])}", flush=True)
 
     steps = args.benchmark_steps or (20 if args.smoke else o.steps)
@@ -1219,13 +1255,15 @@ def main():
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()  # peak_gb = training peak, not the one-time model-load spike
     t0 = time.time()
+    last_log_step = start_step
     run_loss = 0.0
     n_skipped = 0
     gsum = {"dit": 0.0, "te": 0.0}   # interval sum of per-step total grad norms (per group)
     gcnt = 0                          # number of optimizer steps folded into gsum this interval
 
+    valid_losses = pending = 0
+    checkpoint_due = False
     for step in range(start_step, steps):
-        _state["step"] = step
         (z0, ctx, mask, gh, gw, refs, ref_grids, ref_drop, delta_mask_flags,
          center_refs) = sample_batch()
         schedule = get_schedule_for_seqlen(gh * gw, sigma=fl.sigma, base_shift=fl.base_shift,
@@ -1248,88 +1286,76 @@ def main():
             loss = t2i_training_step(dit, z0=z0, context=ctx, text_mask=mask, grid_h=gh, grid_w=gw,
                                      schedule=schedule, flow_cfg=fl, generator=gen,
                                      cfg_dropout_prob=o.cfg_dropout_prob)
-        if not is_finite_loss(loss):
+        if lg.ckpt_every and (step + 1) % lg.ckpt_every == 0:
+            checkpoint_due = True
+        if o.nan_guard and not is_finite_loss(loss):
             n_skipped += 1
             opt.zero_grad(set_to_none=True)
-            sched_lr.step()
-            continue
-
-        if fused:
-            loss.backward()                 # hooks step + free each grad (also fills gstep)
+            pending = 0
         else:
             (loss / o.accum).backward()
-            if (step + 1) % o.accum == 0:
-                for group in opt.param_groups:
-                    for p in group["params"]:
-                        if p.grad is not None and torch.isfinite(p.grad).all():
-                            if o.grad_clip:
-                                gn = torch.nn.utils.clip_grad_norm_(p, o.grad_clip)
-                            else:
-                                gn = p.grad.detach().norm()
-                            gstep[group.get("name", "dit")] += float(gn) ** 2
-                            opt.step_parameter(p, group, 0)
-                        if p.grad is not None:
-                            p.grad = None
-        # The weight update for this step has now been applied -> mark step+1 completed so an interrupt
-        # checkpoint saves the post-update step count (else resume redoes this step: one extra update).
-        _state["step"] = step + 1
-        # Fold this step's per-group total grad norm (sqrt of summed per-param norm^2) into the
-        # interval mean, then reset the per-step accumulator. Only when an optimizer step happened.
-        if fused or (step + 1) % o.accum == 0:
-            for _nm in gstep:
-                gsum[_nm] += gstep[_nm] ** 0.5
-                gstep[_nm] = 0.0
-            gcnt += 1
-        # A PARTIAL update (some params skipped for non-finite grads while others already stepped)
-        # is invisible in the loss and shows only as a slightly lower grad-norm. Track it: a one-off
-        # is tolerable, a sustained streak means the run is quietly training a different model than
-        # intended, so stop with a resumable checkpoint instead of drifting for days.
-        if gskip["n"]:
-            partial_streak["n"] += 1
-            n_partial_steps += 1
-            if partial_streak["n"] >= PARTIAL_STREAK_ABORT:
-                if o.train_dit:
-                    checkpoint(step + 1, tag=f"partial{step + 1:06d}")
-                raise SystemExit(
-                    f"[grad] {partial_streak['n']} consecutive steps with non-finite gradients on "
-                    f"some parameters ({gskip['n']} skipped on the last one). Each such step updated "
-                    f"only part of the model while the LR schedule advanced. A resumable checkpoint "
-                    f"was written at step {step + 1}.")
-        else:
-            partial_streak["n"] = 0
-        gskip.clear()
-        gskip["n"] = 0
-        sched_lr.step()
-        run_loss += float(loss.detach())
-        if ema is not None:
-            ema.update(step)
+            pending += 1
+            run_loss += loss.detach()
+            valid_losses += 1
+            if pending == o.accum or step + 1 == steps:
+                if not fused:
+                    for group in opt.param_groups:
+                        for p in group["params"]:
+                            update_parameter(opt, p, group, device, o.grad_clip, o.nan_guard,
+                                             gstep, gskip, o.accum / pending)
+                for name, total in gstep.items():
+                    gsum[name] += total.sqrt()
+                    total.zero_()
+                gcnt += 1
+                partial = gskip["n"] > 0
+                n_partial_steps.add_(partial)
+                partial_streak.add_(1).mul_(partial)
+                torch.maximum(longest_streak, partial_streak, out=longest_streak)
+                gskip["n"].zero_()
+                # The schedule is expressed in microsteps. Keep LR fixed through accumulation.
+                for _ in range(pending):
+                    sched_lr.step()
+                pending = 0
+                if ema is not None:
+                    ema.update(step)
+        if stop_requested and not pending:
+            checkpoint(step + 1, tag=f"interrupt{step + 1:06d}")
+            tracker.close()
+            return
 
-        if (step + 1) % lg.log_every == 0:
-            dt = (time.time() - t0) / lg.log_every
-            rec = {"step": step + 1, "loss": run_loss / lg.log_every,
+        if (step + 1) % lg.log_every == 0 or step + 1 == steps:
+            if int(longest_streak) >= PARTIAL_STREAK_ABORT:
+                checkpoint(step + 1, tag=f"partial{step + 1:06d}")
+                raise SystemExit(f"[grad] {int(longest_streak)} consecutive partial updates")
+            dt = (time.time() - t0) / max(1, (step + 1) - last_log_step)
+            last_log_step = step + 1
+            rec = {"step": step + 1, "loss": float(run_loss) / valid_losses if valid_losses else None,
                    "lr": sched_lr.get_last_lr()[0], "s_per_step": round(dt, 3),
                    "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2), "skipped": n_skipped,
-                   "partial_steps": n_partial_steps}
+                   "partial_steps": int(n_partial_steps)}
             # Per-group grad-norm (mean over the interval). There is ONE joint flow loss (no
             # separate TE loss exists); te_grad_norm is the honest "is the TE learning" signal.
             if gcnt:
-                rec["dit_grad_norm"] = round(gsum["dit"] / gcnt, 4)
+                rec["dit_grad_norm"] = round(float(gsum["dit"]) / gcnt, 4)
                 if train_te and te_gidx is not None:
                     # Read the live per-group LR from the optimizer (get_last_lr()'s cached
                     # _last_lr is not restored on resume; opt.param_groups is the source of truth).
-                    rec["te_grad_norm"] = round(gsum["te"] / gcnt, 4)
+                    rec["te_grad_norm"] = round(float(gsum["te"]) / gcnt, 4)
                     rec["te_lr"] = opt.param_groups[te_gidx]["lr"]
             with open(metrics_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
             tracker.log(rec, rec["step"])
             print(rec, flush=True)
             run_loss = 0.0
+            valid_losses = 0
             gsum = {"dit": 0.0, "te": 0.0}
             gcnt = 0
             t0 = time.time()
 
-        if lg.ckpt_every and (step + 1) % lg.ckpt_every == 0 and o.train_dit:
+        # A resumable checkpoint must not silently discard a partial gradient window.
+        if checkpoint_due and not pending:
             checkpoint(step + 1)
+            checkpoint_due = False
 
         if lg.sample_every and (step + 1) % lg.sample_every == 0:
             do_preview(f"step{step + 1:06d}")
@@ -1354,7 +1380,9 @@ def main():
                 if (step + 1) in eval_step_set:
                     do_preview(f"step{step + 1:06d}")
                 if scorer is not None:
-                    score = float(scorer(sheet_path=sheet, examples=edit_examples, step=step + 1))
+                    score = scorer(sheet_path=sheet, examples=edit_examples, step=step + 1)
+                    score = ({k: float(v) for k, v in score.items()}
+                             if isinstance(score, dict) else float(score))
                 elif eval_paths:
                     _bd = {}
                     score = run_val(breakdown=_bd)
@@ -1374,7 +1402,7 @@ def main():
                 if _rng_cuda is not None:
                     torch.cuda.set_rng_state_all(_rng_cuda)
 
-            res = best.update(step + 1, score, save_fn=(save_best if o.train_dit else None)) \
+            res = best.update(step + 1, score, save_fn=save_best) \
                 if score is not None else {"invalid": True}
             if res.get("invalid"):
                 # A non-finite or failed score is NOT a data point: never let it define "best" or
@@ -1384,22 +1412,21 @@ def main():
                 print(f"[eval] step {step + 1}: unusable score "
                       f"({eval_fail_streak}/{EVAL_FAIL_BUDGET})", flush=True)
                 if eval_fail_streak >= EVAL_FAIL_BUDGET:
-                    if o.train_dit:
-                        checkpoint(step + 1, tag=f"evalfail{step + 1:06d}")
+                    checkpoint(step + 1, tag=f"evalfail{step + 1:06d}")
                     raise SystemExit(
                         f"[eval] {eval_fail_streak} consecutive unusable eval scores -> aborting so "
                         f"checkpoint selection/early-stop are not silently dead. A resumable "
                         f"checkpoint was written at step {step + 1}.")
             else:
                 eval_fail_streak = 0
-                erec = {"step": step + 1, "eval_score": round(score, 6)}
-                erec.update(best_value=round(res["best_value"], 6),
+                erec = {"step": step + 1, "eval_score": score}
+                erec.update(best_value=res["best_value"],
                             since_improved=res["since_improved"])
                 if res["saved_best"]:
                     erec["saved_best"] = True
                 with open(metrics_path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(erec) + "\n")
-                tracker.log({"eval_score": score}, step + 1)
+                tracker.log(score if isinstance(score, dict) else {"eval_score": score}, step + 1)
                 print(erec, flush=True)
                 if res["should_stop"]:
                     _s = best.summary()
@@ -1407,8 +1434,7 @@ def main():
                           f"{o.early_stop_min_delta} for {res['since_improved']} evals "
                           f"(best {_s['best_value']} @ step {_s['best_step']}; kept {_s['kept']})",
                           flush=True)
-                    if o.train_dit:
-                        checkpoint(step + 1, tag="final")
+                    checkpoint(step + 1, tag="final")
                     stopped_early = True
                     break
             t0 = time.time()   # don't bill eval wall-time to the next step's s/step
@@ -1418,7 +1444,7 @@ def main():
     elif args.smoke:
         do_preview("smoke")
         print("SMOKE OK", flush=True)
-    elif o.train_dit and not stopped_early:
+    elif not stopped_early:
         checkpoint(steps, tag="final")
     if control_step_set:
         print(f"[eval] best: {best.summary()}", flush=True)

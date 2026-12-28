@@ -11,6 +11,7 @@ mirrors the same scalar dict to a tracker when one is configured.
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 
@@ -30,14 +31,14 @@ class Tracker:
         wandb.init(project=project, name=run_name, config=config or {})
       except Exception as e:
         print(f"[tracker] wandb unavailable ({e}); tracking disabled", flush=True)
-        self.backend = "none"
+        self.close()
     elif self.backend == "tensorboard":
       try:
         from torch.utils.tensorboard import SummaryWriter
         self._tb = SummaryWriter(log_dir=out_dir)
       except Exception as e:
         print(f"[tracker] tensorboard unavailable ({e}); tracking disabled", flush=True)
-        self.backend = "none"
+        self.close()
     else:
       print(f"[tracker] unknown backend {self.backend!r}; tracking disabled", flush=True)
       self.backend = "none"
@@ -47,7 +48,7 @@ class Tracker:
     if self.backend == "none":
       return
     scalars = {k: float(v) for k, v in metrics.items()
-               if isinstance(v, (int, float)) and not isinstance(v, bool)}
+               if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
     if not scalars:
       return
     try:
@@ -58,9 +59,10 @@ class Tracker:
           self._tb.add_scalar(k, v, step)
     except Exception as e:
       print(f"[tracker] log failed ({e}); disabling", flush=True)
-      self.backend = "none"
+      self.close()
 
   def close(self) -> None:
+    self.backend = "none"
     try:
       if self._tb is not None:
         self._tb.close()
@@ -68,3 +70,5 @@ class Tracker:
         self._wandb.finish()
     except Exception:
       pass
+    finally:
+      self._tb = self._wandb = None

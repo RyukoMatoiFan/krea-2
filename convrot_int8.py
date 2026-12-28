@@ -188,7 +188,7 @@ def _act_quant_padded(x: torch.Tensor, qmax: int):
     q = torch.empty(m_pad, k, device=x.device, dtype=torch.int8)
     s = torch.empty(m_pad, device=x.device, dtype=torch.float32)
     act_quant, _ = _get_kernels()
-    act_quant[(m_pad,)](x, q, s, m, k, QMAX=qmax, BLOCK_K=1024, num_warps=8)
+    act_quant[(m_pad,)](x.contiguous(), q, s, m, k, QMAX=qmax, BLOCK_K=1024, num_warps=8)
     return q, s
 
 
@@ -255,10 +255,10 @@ class ConvRotInt8Linear(nn.Module):
         super().__init__()
         rot = min(rot_size, largest_pow4_divisor(lin.in_features))
         q, scales = quantize_int8_rows(rotate(lin.weight.data.float(), rot))
-        self.register_buffer("qdata", q, persistent=False)
+        self.qdata = nn.Parameter(q, requires_grad=False)
         # fp32 scales kept as a uint8 byte view: a later ``module.to(dtype=...)`` would otherwise
         # cast them and silently change the dequantization.
-        self.register_buffer("scales_u8", scales.view(torch.uint8), persistent=False)
+        self.scales_u8 = nn.Parameter(scales.view(torch.uint8), requires_grad=False)
         self.bias = (nn.Parameter(lin.bias.data.clone(), requires_grad=False)
                      if lin.bias is not None else None)
         self.in_features, self.out_features, self.rot_size = lin.in_features, lin.out_features, rot
@@ -283,7 +283,7 @@ def eligible(lin: nn.Linear, rot_size: int = 256) -> bool:
 
 def int8_gemm_supported(device=None) -> bool:
     """``torch._int_mm`` needs int8 tensor cores — Ampere (sm_80) and newer."""
-    if not torch.cuda.is_available():
+    if torch.version.hip is not None or not torch.cuda.is_available():
         return False
     major, _ = torch.cuda.get_device_capability(device)
     return major >= 8

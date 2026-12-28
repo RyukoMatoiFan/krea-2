@@ -20,6 +20,30 @@ import torch.nn.functional as F
 E4M3_MAX = 448.0  # max representable magnitude of float8_e4m3fn
 
 
+@torch.library.custom_op("krea::fp8_linear", mutates_args=())
+def fp8_linear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
+               bias: torch.Tensor | None) -> torch.Tensor:
+    return F.linear(x, weight.to(x.dtype) * scale.to(x.dtype),
+                    bias.to(x.dtype) if bias is not None else None)
+
+
+@fp8_linear.register_fake
+def _fp8_fake(x, weight, scale, bias):
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+def _fp8_setup(ctx, inputs, output):
+    ctx.save_for_backward(inputs[1], inputs[2])
+
+
+def _fp8_backward(ctx, grad):
+    weight, scale = ctx.saved_tensors
+    return grad @ (weight.to(grad.dtype) * scale.to(grad.dtype)), None, None, None
+
+
+fp8_linear.register_autograd(_fp8_backward, setup_context=_fp8_setup)
+
+
 class Fp8Linear(nn.Module):
     """Frozen ``nn.Linear`` with the weight in fp8 (e4m3) + a per-output-row scale.
 
@@ -46,9 +70,7 @@ class Fp8Linear(nn.Module):
         return self.weight_fp8
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = self.weight_fp8.to(x.dtype) * self.scale.to(x.dtype)
-        b = self.bias.to(x.dtype) if self.bias is not None else None
-        return F.linear(x, w, b)
+        return fp8_linear(x, self.weight_fp8, self.scale, self.bias)
 
 
 def quantize_dit_fp8(dit) -> int:

@@ -12,8 +12,7 @@ did not train -- while the fine-tune keeps full rank and full fidelity. Doing it
 (compressing the fine-tune and adding it to Turbo) spends precision on exactly the weights the run
 was for.
 
-One SVD serves every rank: factors are truncations of the same decomposition, so ``--cache`` makes a
-rank sweep nearly free after the first pass.
+The randomised decomposition uses a fixed seed for reproducibility.
 
 Self-test, which needs no fine-tune and so can run before one exists: with ``--ft`` equal to
 ``--raw``, ``--scale 1`` and ``--rank 0``, the output must reproduce Turbo exactly.
@@ -48,9 +47,13 @@ def low_rank(delta: torch.Tensor, rank: int, device: str) -> torch.Tensor:
     the approximation is supposed to keep.
     """
     a = delta.to(device=device, dtype=torch.float32)
-    q = min(rank, min(a.shape))
-    u, s, v = torch.svd_lowrank(a, q=q, niter=4)
-    return (u * s) @ v.T
+    q = min(rank + 8, min(a.shape))
+    with torch.random.fork_rng(devices=[a.device] if a.is_cuda else []):
+        torch.default_generator.manual_seed(0)
+        if a.is_cuda:
+            torch.cuda.default_generators[a.device.index].manual_seed(0)
+        u, s, v = torch.svd_lowrank(a, q=q, niter=4)
+    return (u[:, :rank] * s[:rank]) @ v[:, :rank].T
 
 
 def main() -> None:
@@ -132,7 +135,8 @@ def main() -> None:
         return
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
-    save_file(out, args.out)
+    save_file(out, args.out + ".tmp", metadata=ff.metadata())
+    os.replace(args.out + ".tmp", args.out)
     print(f"wrote {args.out}  ({os.path.getsize(args.out)/1e9:.2f} GB)  "
           f"scale={args.scale} rank={args.rank or 'full'}  "
           f"low-rank {n_lr:,} / direct {n_direct:,}")

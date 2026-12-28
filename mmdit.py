@@ -22,6 +22,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 _CUDNN_SDPA = (
     hasattr(SDPBackend, "CUDNN_ATTENTION")
     and torch.cuda.is_available()
+    and torch.backends.cudnn.is_available()
     and torch.version.hip is None
 )
 
@@ -66,8 +67,10 @@ def attention(
         x = F.scaled_dot_product_attention(
             q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
         )
-    elif _CUDNN_SDPA and q.is_cuda:
-        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+    elif _CUDNN_SDPA and q.is_cuda and mask is None and q.dtype in (torch.float16, torch.bfloat16):
+        # Even on CUDA some shapes (e.g. a single text layer) require a fallback.
+        with sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION,
+                          SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH], set_priority=True):
             x = F.scaled_dot_product_attention(
                 q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
             )
@@ -106,7 +109,7 @@ def _flex(q, k, v, *, block_mask, scale, enable_gqa):
     return _compiled_flex()(q, k, v, block_mask=block_mask, scale=scale, enable_gqa=enable_gqa)
 
 
-def ref_block_mask(txt_len: int, ref_lens: list[int], tgt_len: int, total: int, device):
+def ref_block_mask(txt_len: int, ref_lens: list[int], tgt_len: int, total: int, device, mask=None):
     """Block mask that drops attention BETWEEN DIFFERENT references.
 
     Sequence layout is ``[text | ref_0 .. ref_{n-1} | target]``. Each reference is a coherent image
@@ -128,9 +131,10 @@ def ref_block_mask(txt_len: int, ref_lens: list[int], tgt_len: int, total: int, 
 
     def mask_mod(b, h, qi, ki):
         sq, sk = seg[qi], seg[ki]
-        return (~((sq >= 2) & (sk >= 2))) | (sq == sk)
+        allowed = (~((sq >= 2) & (sk >= 2))) | (sq == sk)
+        return allowed if mask is None else allowed & mask[b, ki]
 
-    return create_block_mask(mask_mod, B=None, H=None, Q_LEN=total, KV_LEN=total, device=device)
+    return create_block_mask(mask_mod, B=None if mask is None else mask.size(0), H=None, Q_LEN=total, KV_LEN=total, device=device)
 
 
 def temb(
@@ -388,13 +392,28 @@ class SingleStreamBlock(nn.Module):
         self.mlp = SwiGLU(features, multiplier, bias)
 
     def forward(
-        self, x: Tensor, vec: Tensor, freqs: Tensor, mask: Tensor | None = None
+        self, x: Tensor, vec: Tensor, freqs: Tensor, mask: Tensor | None = None,
+        ref_band: tuple[int, int] | None = None,
     ) -> Tensor:
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
-        x = x + pregate * self.attn(
-            (1 + prescale) * self.prenorm(x) + preshift, freqs, mask
-        )
-        x = x + postgate * self.mlp((1 + postscale) * self.postnorm(x) + postshift)
+
+        def modulate(y, scale, shift=None):
+            def apply(part, index):
+                factor = scale[:, index:index + 1] if ref_band else scale
+                if shift is None:
+                    return factor * part
+                bias = shift[:, index:index + 1] if ref_band else shift
+                return (1 + factor) * part + bias
+
+            if ref_band is None:
+                return apply(y, 0)
+            start, end = ref_band
+            return torch.cat((apply(y[:, :start], 0), apply(y[:, start:end], 1),
+                              apply(y[:, end:], 0)), dim=1)
+
+        attn = self.attn(modulate(self.prenorm(x), prescale, preshift), freqs, mask)
+        x = x + modulate(attn, pregate)
+        x = x + modulate(self.mlp(modulate(self.postnorm(x), postscale, postshift)), postgate)
 
         return x
 
@@ -508,7 +527,9 @@ class SingleStreamDiT(nn.Module):
         for p in block.parameters():
             if skip and p.requires_grad:        # keep trainable params (LoRA adapters) resident
                 continue
-            p.data = p.data.to(device, non_blocking=True)
+            p.data = p.data.to(device, non_blocking=device.type == "cuda")
+            if p.grad is not None:
+                p.grad.data = p.grad.data.to(device, non_blocking=device.type == "cuda")
 
     def _swap_pre_hook(self, module, args):
         # Fires for both the real forward and the checkpoint recompute -> weights on GPU when used.
@@ -550,9 +571,9 @@ class SingleStreamDiT(nn.Module):
         t_hidden = self.tmlp(temb(t, self.config.tdim, device=img.device, dtype=img.dtype))
         tvec = self.tproj(t_hidden)
 
-        txtmask = _mask(mask[:, : context.shape[1]])
+        txtmask = _mask(mask[:, : context.shape[1]]) if mask is not None else None
         if txt_attn_override is not None:
-            txtmask = txtmask & txt_attn_override
+            txtmask = txt_attn_override if txtmask is None else txtmask & txt_attn_override
 
         context = self.txtfusion(context, mask=txtmask)
         context = self.txtmlp(context)
@@ -567,40 +588,34 @@ class SingleStreamDiT(nn.Module):
         _padlen = (-fulllen) % self.pad_to_multiple if self.pad_to_multiple else 0
         if _padlen > 0:
             combined = F.pad(combined, (0, 0, 0, _padlen))
+            if mask is None:
+                mask = torch.ones(combined.size(0), fulllen, device=combined.device, dtype=torch.bool)
             mask = F.pad(mask, (0, _padlen), value=False)
             pos = F.pad(pos, (0, 0, 0, _padlen))
 
-        # An all-true mask carries no information; passing None instead lets the attention kernel
-        # take its unmasked path. ``.all()`` costs one host sync per forward, negligible next to
-        # the mask it avoids materialising.
-        informative = attn_mask_override is not None or not bool(mask.all())
-        if not informative and self.skip_ref_cross_attention and ref_len and ref_lens:
-            mask = ref_block_mask(txtlen, ref_lens, imglen - ref_len,
-                                  combined.shape[1], combined.device)
-        elif not informative:
+        if not _padlen and attn_mask_override is None and mask is not None and bool(mask.all()):
             mask = None
+
+        if self.skip_ref_cross_attention and ref_len and ref_lens and attn_mask_override is None:
+            mask = ref_block_mask(txtlen, ref_lens, imglen - ref_len,
+                                  combined.shape[1], combined.device, mask)
         else:
-            mask = _mask(mask)
+            mask = _mask(mask) if mask is not None else None
             if attn_mask_override is not None:
-                if _padlen > 0:
+                if _padlen:
                     attn_mask_override = F.pad(attn_mask_override, (0, _padlen, 0, _padlen),
                                                value=False)
-                mask = mask & attn_mask_override
+                mask = attn_mask_override if mask is None else mask & attn_mask_override
 
         freqs = self.posemb(pos)
 
-        # Per-token timestep modulation for in-context edit: clean reference image tokens see t=0.
-        # ``tvec`` broadcasts (B,1,6f) across all tokens by default; here we expand to (B,L,6f) and
-        # overwrite the reference band [txtlen : txtlen+ref_len] with the t=0 projection. The block's
-        # DoubleSharedModulation consumes (B,L,6f) unchanged (adds its bias, chunks on dim=-1). Trailing
-        # pad tokens keep ``t`` — irrelevant (masked as keys, sliced off the output).
+        # Keep only the noisy and clean projections. Each block broadcasts them by slice.
+        ref_band = None
         if ref_len:
-            B = combined.shape[0]
             t0 = torch.zeros_like(t)
             tvec0 = self.tproj(self.tmlp(temb(t0, self.config.tdim, device=img.device, dtype=img.dtype)))
-            tok = tvec.expand(B, combined.shape[1], tvec.shape[-1]).contiguous()
-            tok[:, txtlen: txtlen + ref_len, :] = tvec0.expand(B, ref_len, tvec0.shape[-1])
-            tvec = tok
+            tvec = torch.cat((tvec, tvec0), dim=1)
+            ref_band = (txtlen, txtlen + ref_len)
 
         swap = self._swap_blocks
         checkpoint_blocks = self.gradient_checkpointing_blocks
@@ -615,7 +630,7 @@ class SingleStreamDiT(nn.Module):
             if self.gradient_checkpointing and self.training and i < checkpoint_blocks:
                 inp = combined
                 combined = torch.utils.checkpoint.checkpoint(
-                    block_forward, inp, tvec, freqs, mask, use_reentrant=False
+                    block_forward, inp, tvec, freqs, mask, ref_band, use_reentrant=False
                 )
                 if swapped:
                     # Real forward done; the checkpoint recompute re-pages the block in via the
@@ -625,7 +640,7 @@ class SingleStreamDiT(nn.Module):
                         inp.register_hook(self._mk_post_bwd_offload(block))
             else:
                 inp = combined
-                combined = block_forward(inp, tvec, freqs, mask)
+                combined = block_forward(inp, tvec, freqs, mask, ref_band)
                 if swapped:
                     if not self.training:
                         self._swap_offload(block)                 # inference: free immediately

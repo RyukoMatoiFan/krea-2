@@ -8,6 +8,7 @@ https://github.com/ostris/ai-toolkit/blob/7e7053fc9a2e78df999d05ab18d1e64af02834
 from __future__ import annotations
 
 import base64
+from functools import lru_cache
 import struct
 import zlib
 
@@ -19,8 +20,13 @@ _RAW = zlib.decompress(base64.b85decode(_PAYLOAD))
 EMPIRICAL_1000 = struct.unpack("<1000f", _RAW)
 
 
+@lru_cache(maxsize=None)
+def _table(device, dtype):
+    return torch.as_tensor(EMPIRICAL_1000, device=device, dtype=dtype)
+
+
 def empirical_timestep_weight(t: torch.Tensor) -> torch.Tensor:
     """Look up the source curve for Krea flow time ``t`` (1=noise, 0=data)."""
-    table = torch.as_tensor(EMPIRICAL_1000, device=t.device, dtype=t.dtype)
+    table = _table(t.device, t.dtype)
     index = ((1.0 - t.clamp(0.001, 1.0)) * 1000.0).round().long().clamp(0, 999)
     return table[index]

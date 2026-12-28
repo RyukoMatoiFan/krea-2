@@ -39,6 +39,9 @@ def _pipeline(
     dtype=torch.bfloat16,
 ):
     """Build the autoencoder, text encoder, and MMDiT, load weights, and move to GPU."""
+    ckpt = checkpoints[checkpoint]
+    if not ckpt:
+        raise click.ClickException(f"Set {checkpoint.upper()} to the local .safetensors checkpoint path")
     ae = QwenAutoencoder()
     encoder = Qwen3VLConditioner(
         text_encoder_config.model_id,
@@ -50,7 +53,6 @@ def _pipeline(
     with torch.device("meta"):
         mmdit = SingleStreamDiT(mmdit_config)
 
-    ckpt = checkpoints[checkpoint]
     mmdit.load_state_dict(load_file(ckpt), strict=True, assign=True)
     mmdit = mmdit.to(device=device, dtype=dtype).eval().requires_grad_(False)
     ae = ae.to(device=device, dtype=dtype).eval().requires_grad_(False)
@@ -119,6 +121,7 @@ def main(
         ae,
         encoder,
         [prompt] * num_images,
+        device="cuda", dtype=torch.bfloat16,
         width=width,
         height=height,
         steps=steps,

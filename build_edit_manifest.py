@@ -31,7 +31,7 @@ def main() -> None:
                     help="filesystem dir to existence-check against (default: --train-dir)")
     ap.add_argument("--out", required=True, help="output manifest jsonl")
     ap.add_argument("--instr-field", default="text", help="sft.jsonl field holding the instruction")
-    ap.add_argument("--limit", type=int, default=0, help="only the first N lines (0 = all)")
+    ap.add_argument("--limit", type=int, default=0, help="only the first N written records (0 = all)")
     ap.add_argument("--require-images", action="store_true",
                     help="skip a line if its _src/_tgt jpg is missing on disk")
     args = ap.parse_args()
@@ -40,11 +40,8 @@ def main() -> None:
     rel = args.train_dir
     written = skipped_missing = skipped_blank = 0
     with open(args.sft, encoding="utf-8") as f, open(args.out, "w", encoding="utf-8") as g:
-        for i, ln in enumerate(f):
-            ln = ln.strip()
-            if not ln:
-                continue
-            if args.limit and written + skipped_missing + skipped_blank >= args.limit:
+        for i, ln in enumerate(line for line in f if line.strip()):
+            if args.limit and written >= args.limit:
                 break
             d = json.loads(ln)
             instr = (d.get(args.instr_field) or "").strip()

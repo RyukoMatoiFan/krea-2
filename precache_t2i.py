@@ -26,6 +26,7 @@ from einops import rearrange
 from PIL import Image
 
 from constants import PATCH_SIZE, VAE_COMPRESSION
+from data_io import atomic_output, check_failures, read_rgb
 from loading import build_encoder, build_vae
 from training_config import apply_runtime, dtype_of, load_config
 from training_utils import aspect_buckets, nearest_bucket
@@ -74,10 +75,74 @@ def read_caption(image_path: str, cfg) -> str | None:
     return ""
 
 
+def _stat_id(path: str) -> str:
+    """size+mtime as a content proxy. A full content hash over the whole dataset costs more than the
+    encode it protects; size+mtime catches an edited or replaced file, which is the real risk."""
+    try:
+        st = os.stat(path)
+        return f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return "missing"
+
+
+def _payload_sig(
+    tgt: str,
+    refs: list,
+    caption: str,
+    res: int,
+    cache_text: bool,
+    *,
+    annotations: dict | None = None,
+    system_prompt: str = "",
+    encoder_id: str = "",
+    vae_id: str = "",
+    aspect_bucketing: bool = False,
+    bucket_pixels: int = 0,
+    num_buckets: int = 9,
+    edit_ref_geometry: str = "square",
+    fit_ref_crop_tolerance: float = 0.08,
+) -> str:
+    """Fingerprint of everything a cached payload depends on.
+
+    Reference ORDER is significant (each reference occupies its own RoPE frame, so swapping two
+    references is a different training example), which is why this hashes the ordered list rather
+    than a set.
+
+    Includes the PRODUCERS of the payload, not just its inputs: the text encoder identity and system
+    prompt (they determine cached text), the VAE identity (it determines every latent), and file
+    size+mtime (an image can be replaced in place). Hashing only path strings would not detect
+    changes to producer settings when every input path stays identical.
+    """
+    import hashlib
+
+    h = hashlib.sha256()
+    h.update(os.path.abspath(tgt).replace("\\", "/").encode("utf-8"))
+    h.update(_stat_id(tgt).encode("utf-8"))
+    for r in refs:                       # ordered on purpose
+        h.update(b"\x00")
+        h.update(os.path.abspath(r).replace("\\", "/").encode("utf-8"))
+        h.update(_stat_id(r).encode("utf-8"))
+    h.update(b"\x01")
+    h.update((caption or "").encode("utf-8"))
+    h.update(
+        f"|res={int(res)}|text={bool(cache_text)}|aspect={bool(aspect_bucketing)}"
+        f"|bucket_pixels={int(bucket_pixels)}|num_buckets={int(num_buckets)}"
+        f"|ref_geometry={edit_ref_geometry}|fit_tol={float(fit_ref_crop_tolerance):.8g}"
+        .encode("utf-8"))
+    h.update(f"|sys={system_prompt}|enc={encoder_id}|vae={vae_id}".encode("utf-8"))
+    if annotations:
+        h.update(b"|annotations=")
+        h.update(json.dumps(annotations, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
 def atomic_save(obj: dict, path: str) -> None:
-    tmp = path + ".tmp"
-    torch.save(obj, tmp)
-    os.replace(tmp, path)
+    with atomic_output(path) as tmp:
+        torch.save(obj, tmp)
+
+
+def relative_key(path, root):
+    return os.path.relpath(path, root).replace("\\", "/")
 
 
 def main() -> None:
@@ -117,9 +182,9 @@ def main() -> None:
     manifest = {}
     if os.path.exists(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as f:
-            manifest = json.load(f)
+            manifest = {k.replace("\\", "/"): v for k, v in json.load(f).items()}
     for p in images:
-        rel = os.path.relpath(p, img_dir)
+        rel = relative_key(p, img_dir)
         if rel not in manifest:
             manifest[rel] = len(manifest)
     if args.shard == 0:
@@ -148,29 +213,34 @@ def main() -> None:
 
     done = skipped = failed = 0
     for p in images:
-        rel = os.path.relpath(p, img_dir)
+        rel = relative_key(p, img_dir)
         idx = manifest[rel]
         if idx % args.num_shards != args.shard:
             continue
         out = os.path.join(cache_dir, f"{idx:06d}.pt")
         src = os.path.abspath(p)
+        caption = read_caption(p, cfg)
+        if caption is None:
+            print(f"  WARN no caption sidecar for {rel}; skipping", flush=True)
+            failed += 1
+            check_failures(done, failed)
+            continue
+
+        sig = _payload_sig(p, [], caption, cfg.data.resolution, args.cache_text,
+                           system_prompt=cfg.data.text_system_prompt, encoder_id=cfg.paths.text_encoder_id,
+                           vae_id=cfg.paths.vae_id, aspect_bucketing=cfg.data.aspect_bucketing,
+                           bucket_pixels=cfg.data.bucket_pixels, num_buckets=cfg.data.num_buckets)
         if os.path.exists(out):  # content-aware skip
             try:
-                prev = torch.load(out, map_location="cpu", weights_only=False)
-                if prev.get("src") == src:
+                prev = torch.load(out, map_location="cpu", weights_only=True)
+                if prev.get("sig") == sig:
                     skipped += 1
                     continue
             except Exception:
                 pass
 
-        caption = read_caption(p, cfg)
-        if caption is None:
-            print(f"  WARN no caption sidecar for {rel}; skipping", flush=True)
-            skipped += 1
-            continue
-
         try:
-            img = Image.open(p)
+            img = read_rgb(p)
             if buckets is not None:
                 H, W = nearest_bucket(img.width, img.height, buckets)
             else:
@@ -179,39 +249,31 @@ def main() -> None:
             z = encode_latent(vae, x)                       # (1,16,H_lat,W_lat)
             tokens = patchify(z, PATCH_SIZE)[0].to(torch.bfloat16).cpu()  # (gh*gw, 64)
             gh, gw = H // ALIGN, W // ALIGN
+            payload = {"z_tgt": tokens, "grid_h": gh, "grid_w": gw, "idx": idx,
+                       "caption": caption, "src": src, "sig": sig}
+            if args.cache_text:
+                hiddens, mask = encoder([caption])              # (1,L,12,2560), (1,L) bool
+                payload["llm_text"] = hiddens[0][mask[0]].to(torch.bfloat16).cpu()  # (n_text,12,2560)
         except Exception as e:
             print(f"  WARN encode failed for {rel}: {type(e).__name__} {e}; skipping", flush=True)
-            # Counted apart from `skipped`. A missing caption is a data property and expected in
-            # small numbers; an encode failure means the encoder stack is broken. One shared
-            # counter would let a run where every image failed still exit 0, leaving a cache
-            # holding a silently biased subset -- the worst outcome, because training proceeds.
             failed += 1
-            if failed > max(10, 0.01 * (done + failed)):
-                raise SystemExit(
-                    f"aborting: {failed} encode failures against {done} cached "
-                    f"(last: {type(e).__name__} {e}) -- this is the encoder, not the data")
+            check_failures(done, failed)
             continue
 
-        payload = {"z_tgt": tokens, "grid_h": gh, "grid_w": gw, "idx": idx,
-                   "caption": caption, "src": src}
-        if args.cache_text:
-            hiddens, mask = encoder([caption])              # (1,L,12,2560), (1,L) bool
-            payload["llm_text"] = hiddens[0][mask[0]].to(torch.bfloat16).cpu()  # (n_text,12,2560)
         atomic_save(payload, out)
         done += 1
         if done % 50 == 0:
             print(f"  {done} cached ({skipped} skipped, {failed} failed)", flush=True)
 
+    check_failures(done, failed, final=True)
     if done == 0 and skipped == 0 and failed == 0:
         raise SystemExit("shard produced 0 caches -- check img_dir / captions")
     print(f"DONE cached={done} skipped={skipped} failed={failed} -> {cache_dir}", flush=True)
 
 
 def atomic_save_json(obj, path: str) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with atomic_output(path) as tmp, open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f)
-    os.replace(tmp, path)
 
 
 if __name__ == "__main__":

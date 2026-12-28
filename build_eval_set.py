@@ -39,10 +39,7 @@ def main() -> None:
 
     by_type: dict[str, list] = collections.defaultdict(list)
     with open(args.manifest, encoding="utf-8") as f:
-        for i, ln in enumerate(f):
-            ln = ln.strip()
-            if not ln:
-                continue
+        for i, ln in enumerate(line for line in f if line.strip()):
             by_type[json.loads(ln).get("edit_type", "")].append((i, json.loads(ln)))
 
     def absp(p: str) -> str:
@@ -52,7 +49,7 @@ def main() -> None:
         return {"idx": i, "src": absp(d["refs"][0]), "tgt": absp(d["target"]),
                 "instruction": d["instruction"], "edit_type": d.get("edit_type", "")}
 
-    holdout = [entry(i, d) for items in by_type.values() for i, d in items[-args.per_type:]]
+    holdout = [entry(i, d) for items in by_type.values() for i, d in items[max(0, len(items) - args.per_type):]]
 
     by_fam: dict[str, list] = collections.defaultdict(list)
     for e in holdout:

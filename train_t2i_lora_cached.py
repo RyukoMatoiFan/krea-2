@@ -14,6 +14,7 @@ import json
 import os
 import random
 import signal
+from dataclasses import replace
 import time
 from contextlib import nullcontext
 
@@ -44,14 +45,27 @@ from trackers import Tracker
 from training_config import apply_runtime, dtype_of, load_config
 from training_utils import (
     EmaModel,
-    build_lr_scheduler,
-    build_optimizer,
+    adapter_optimizer,
     compute_val_loss,
     is_finite_loss,
     load_resume_state,
     reference_delta_loss_mask,
     save_resume_state,
 )
+
+
+def rotate_adapters(directory, prefix, keep):
+    for suffix in (".safetensors", ".te.safetensors"):
+        rotate_by_glob(os.path.join(directory, f"{prefix}_step*{suffix}"), keep, suffix=suffix)
+
+
+def step_adapters(opt, params, clip, guard):
+    norm = torch.nn.utils.clip_grad_norm_(params, clip if clip > 0 else float("inf"))
+    finite = not guard or bool(torch.isfinite(norm))
+    if finite:
+        opt.step()
+    opt.zero_grad(set_to_none=True)
+    return finite
 
 
 def main():
@@ -128,13 +142,9 @@ def main():
                            include_txtmlp=lc.target_txtmlp,
                            variant=lc.variant) \
         if lc.train_transformer else {}          # train_transformer=False -> TE-only (DiT frozen)
-    # fp8 requires gradient checkpointing: otherwise the per-forward dequant is retained for backward
-    # across every layer, erasing the memory saving. Force it on when fp8 is active. int8 does not
-    # need it -- its backward re-derives the weight from the stored codes and never holds a
-    # dequantized copy.
-    if fp8_base and not o.grad_checkpointing:
-        print("note: enabling gradient checkpointing (required by the fp8 base)", flush=True)
-    dit.gradient_checkpointing = o.grad_checkpointing or fp8_base
+    dit.pad_to_multiple = cfg.data.pad_to_multiple
+    dit.skip_ref_cross_attention = cfg.data.skip_ref_cross_attention
+    dit.gradient_checkpointing = o.grad_checkpointing
     dit.gradient_checkpointing_blocks = o.grad_checkpointing_blocks
     dit.train()  # enables grad-ckpt; base params stay frozen, only adapters require grad
     print(f"injected {len(adapters)} LoRA adapters", flush=True)
@@ -230,7 +240,7 @@ def main():
         try:
             if edit_examples:
                 render_edit_previews(dit, vae, preview_encoder, edit_examples, out,
-                                     res=cfg.data.resolution, steps=lg.sample_steps,
+                                     device=device, dtype=dtype, res=cfg.data.resolution, steps=lg.sample_steps,
                                      guidance=lg.sample_guidance, seed=cfg.runtime.seed,
                                      vlm_cond=cfg.data.edit_vlm_cond,
                                      vlm_image_size=cfg.data.vlm_image_size,
@@ -238,7 +248,7 @@ def main():
                                      fit_ref_crop_tolerance=cfg.data.fit_ref_crop_tolerance)
             else:
                 render_previews(dit, vae, preview_encoder, DEFAULT_PREVIEWS[: lg.sample_count], out,
-                                res=cfg.data.resolution, steps=lg.sample_steps,
+                                device=device, dtype=dtype, res=cfg.data.resolution, steps=lg.sample_steps,
                                 guidance=lg.sample_guidance, seed=cfg.runtime.seed)
         except Exception as e:
             print(f"[preview] {tag} failed (non-fatal): {type(e).__name__} {e}", flush=True)
@@ -246,10 +256,7 @@ def main():
     params = lora_parameters(adapters) + lora_parameters(te_adapters)
     if not params:
         raise SystemExit("nothing to train: lora.train_transformer=False and lora.te_rank=0")
-    opt = build_optimizer(o.optimizer, params, o.lr, weight_decay=o.weight_decay)
-    sched_lr = build_lr_scheduler(opt, scheduler=o.lr_scheduler, warmup=o.warmup,
-                                  total_steps=o.steps, min_lr_ratio=o.min_lr_ratio,
-                                  num_restarts=o.num_restarts)
+    opt, sched_lr = adapter_optimizer(o, params, [*adapters.values(), *te_adapters.values()])
 
     gen = torch.Generator(device=device).manual_seed(cfg.runtime.seed)
     rng = random.Random(cfg.runtime.seed)
@@ -329,7 +336,11 @@ def main():
                 prior_caps = [strip_trigger(c, dp.trigger) for c in caps]
                 with torch.no_grad(), (lora_disabled(dop_encoder.qwen) if te_adapters
                                        else nullcontext()):
-                    ctx_p, mask_p = dop_encoder(prior_caps, images=vlm_imgs)
+                    if ref_drop is not None:
+                        ctx_p, mask_p = encode_text_with_ref_dropout(
+                            dop_encoder, prior_caps, vlm_imgs, ref_drop)
+                    else:
+                        ctx_p, mask_p = dop_encoder(prior_caps, images=vlm_imgs)
                 ctx_p, mask_p = ctx_p.to(device).detach(), mask_p.to(device).detach()
         return (z0, ctx, mask, gh, gw, refs, ref_grids, ref_drop, delta_mask_flags,
                 ref_geometry == "fit", ctx_p, mask_p)
@@ -355,6 +366,8 @@ def main():
         d = load_sample(p, device)
         val_groups.setdefault((int(d["grid_h"]), int(d["grid_w"])), []).append(p)
 
+    val_flow = replace(fl, noise_offset=0.0, input_perturbation=0.0)
+
     def run_val():
         was_training = dit.training
         dit.eval()
@@ -376,11 +389,11 @@ def main():
                 if refs is not None:
                     return edit_training_step(dit, z0=z0, refs=refs, ref_grids=ref_grids, context=ctx,
                                               text_mask=mask, grid_h=gh, grid_w=gw, schedule=vsched,
-                                              flow_cfg=fl, generator=g, cfg_dropout_prob=0.0,
+                                              flow_cfg=val_flow, generator=g, cfg_dropout_prob=0.0,
                                               ref_dropout_prob=0.0, t_override=t,
                                               disable_weighting=True, center_refs=center_refs)
                 return t2i_training_step(dit, z0=z0, context=ctx, text_mask=mask, grid_h=gh, grid_w=gw,
-                                         schedule=vsched, flow_cfg=fl, generator=g, cfg_dropout_prob=0.0,
+                                         schedule=vsched, flow_cfg=val_flow, generator=g, cfg_dropout_prob=0.0,
                                          t_override=t, disable_weighting=True)
 
             v = compute_val_loss(loss_fn, batches)
@@ -406,11 +419,12 @@ def main():
     def checkpoint(step_n, *, tag=None):
         tag = tag or f"step{step_n:06d}"
         wpath = os.path.join(ckpt_dir, f"lora_{tag}.safetensors")
+        keep = max(1, int(lg.keep_last))
         _save_adapters(wpath)
-        rotate_by_glob(os.path.join(ckpt_dir, "lora_step*.safetensors"), 2)
+        rotate_adapters(ckpt_dir, "lora", keep)
         spath = os.path.join(ckpt_dir, f"trainstate_{tag}.pt")
         save_resume_state(spath, step=step_n, optimizer=opt, scheduler=sched_lr, gen=gen, rng=rng, ema=ema)
-        rotate_by_glob(os.path.join(ckpt_dir, "trainstate_step*.pt"), 2)
+        rotate_by_glob(os.path.join(ckpt_dir, "trainstate_step*.pt"), keep)
         epath = None
         if ema is not None:
             epath = os.path.join(ckpt_dir, f"lora_ema_{tag}.safetensors")
@@ -420,18 +434,18 @@ def main():
                 _save_adapters(epath, ema_tag=True)
             finally:
                 ema.restore()
-            rotate_by_glob(os.path.join(ckpt_dir, "lora_ema_step*.safetensors"), 2)
-        write_resume_marker(ckpt_dir, step=step_n, weights=wpath, state=spath, ema=epath)
+            rotate_adapters(ckpt_dir, "lora_ema", keep)
+        te_path = wpath.replace(".safetensors", ".te.safetensors") if te_adapters else None
+        write_resume_marker(ckpt_dir, step=step_n, weights=wpath if adapters else te_path,
+                            state=spath, ema=epath, te=te_path)
         return wpath
 
     # ----- Graceful interrupt: full resumable checkpoint, then exit -----
-    _state = {"step": 0}
+    stop_requested = False
 
     def _on_signal(signum, frame):
-        try:
-            checkpoint(_state["step"], tag=f"interrupt{_state['step']:06d}")
-        finally:
-            os._exit(0)
+        nonlocal stop_requested
+        stop_requested = True
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
@@ -442,16 +456,17 @@ def main():
         if adapters:
             load_lora_weights(adapters, marker["_weights_path"])
         if te_adapters:
-            tep = marker["_weights_path"].replace(".safetensors", ".te.safetensors")
+            tep = marker.get("_te_path") or marker["_weights_path"].replace(".safetensors", ".te.safetensors")
             if os.path.exists(tep):
                 load_lora_weights(te_adapters, tep, key_prefix="text_encoder")
         start_step = load_resume_state(marker["_state_path"], optimizer=opt, scheduler=sched_lr,
                                        gen=gen, rng=rng, ema=ema)
-        _state["step"] = start_step
         print(f"RESUMED at step {start_step} from {os.path.basename(marker['_weights_path'])}", flush=True)
 
     steps = 20 if args.smoke else o.steps
     print(f"training {steps} LoRA steps (optimizer={o.optimizer}, accum={o.accum})", flush=True)
+    if sched_lr is None:
+        opt.eval()
     # Step-0 baseline: render the untrained base model's samples so every later sheet is comparable.
     if lg.sample_every and start_step == 0:
         do_preview("step000000_base")
@@ -462,8 +477,11 @@ def main():
     run_dop = 0.0
     n_dop = 0
     n_skipped = 0
+    valid_losses = pending = 0
+    checkpoint_due = False
     for step in range(start_step, steps):
-        _state["step"] = step
+        if sched_lr is None:
+            opt.train()
         dop_step = dop_on and (step % dp.every == 0)
         (z0, ctx, mask, gh, gw, refs, ref_grids, ref_drop, delta_mask_flags,
          center_refs, ctx_p, mask_p) = sample_batch(dop_step)
@@ -492,28 +510,45 @@ def main():
                                      cfg_dropout_prob=o.cfg_dropout_prob,
                                      preserve_context=ctx_p, preserve_text_mask=mask_p,
                                      preserve_weight=dp.weight, loss_parts=parts)
-        if not is_finite_loss(loss):
+        if lg.ckpt_every and (step + 1) % lg.ckpt_every == 0:
+            checkpoint_due = True
+        if o.nan_guard and not is_finite_loss(loss):
             n_skipped += 1
             opt.zero_grad(set_to_none=True)
-            sched_lr.step()
-            continue
-        (loss / o.accum).backward()
-        if (step + 1) % o.accum == 0:
-            if o.grad_clip:
-                torch.nn.utils.clip_grad_norm_(params, o.grad_clip)
-            opt.step()
-            opt.zero_grad(set_to_none=True)
-        sched_lr.step()
-        run_loss += float(loss.detach())
-        if parts:
-            run_dop += parts["loss_dop"]
-            n_dop += 1
-        if ema is not None:
-            ema.update(step)
+            pending = 0
+        else:
+            (loss / o.accum).backward()
+            pending += 1
+            run_loss += loss.detach()
+            valid_losses += 1
+            if parts:
+                run_dop += parts["loss_dop"]
+                n_dop += 1
+            if pending == o.accum or step + 1 == steps:
+                if pending < o.accum:
+                    for p in params:
+                        if p.grad is not None:
+                            p.grad.mul_(o.accum / pending)
+                if step_adapters(opt, params, o.grad_clip, o.nan_guard):
+                    if sched_lr is not None:
+                        for _ in range(pending):
+                            sched_lr.step()
+                    if ema is not None:
+                        ema.update(step)
+                else:
+                    n_skipped += 1
+                pending = 0
+        if sched_lr is None and (step + 1 == steps or ((stop_requested or checkpoint_due) and not pending)
+              or any(n and (step + 1) % n == 0 for n in (lg.val_every, lg.sample_every))):
+            opt.eval()
+        if stop_requested and not pending:
+            checkpoint(step + 1, tag=f"interrupt{step + 1:06d}")
+            tracker.close()
+            return
 
         if (step + 1) % lg.log_every == 0:
             dt = (time.time() - t0) / lg.log_every
-            rec = {"step": step + 1, "loss": run_loss / lg.log_every, "lr": sched_lr.get_last_lr()[0],
+            rec = {"step": step + 1, "loss": float(run_loss) / valid_losses if valid_losses else None, "lr": opt.param_groups[0]["lr"],
                    "s_per_step": round(dt, 3), "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
                    "skipped": n_skipped}
             if n_dop:
@@ -526,6 +561,7 @@ def main():
             tracker.log(rec, rec["step"])
             print(rec, flush=True)
             run_loss = 0.0
+            valid_losses = 0
             t0 = time.time()
         if lg.val_every and (step + 1) % lg.val_every == 0 and val_groups:
             vrec = {"step": step + 1, "val_loss": run_val()}
@@ -534,8 +570,10 @@ def main():
             tracker.log({"val_loss": vrec["val_loss"]}, vrec["step"])
             print({"step": vrec["step"], "val_loss": round(vrec["val_loss"], 5)}, flush=True)
             t0 = time.time()
-        if lg.ckpt_every and (step + 1) % lg.ckpt_every == 0:
+        # A resumable checkpoint must not silently discard a partial gradient window.
+        if checkpoint_due and not pending:
             checkpoint(step + 1)
+            checkpoint_due = False
         if lg.sample_every and (step + 1) % lg.sample_every == 0:
             do_preview(f"step{step + 1:06d}")
 

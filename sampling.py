@@ -9,6 +9,8 @@ from PIL import Image
 
 def roundup(value, multiple, name):
     """Round `value` up to the nearest multiple, logging when padding is applied."""
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
     aligned = ((value + multiple - 1) // multiple) * multiple
     if aligned != value:
         print(
@@ -78,7 +80,7 @@ def sample(
     """End-to-end text-to-image sampling: encode -> euler+CFG denoise -> decode.
 
     ``images`` (style-reference): one reference image per prompt fed through the VLM encoder so
-    image-derived conditioning enters the text stream; the unconditional CFG branch stays text-only.
+    image-derived conditioning enters the text stream; the unconditional CFG branch matches zero-context dropout.
     """
     patch = model.config.patch
 
@@ -116,7 +118,10 @@ def sample(
     # The unconditional branch is only used for CFG; skip encoding/prep entirely
     # when guidance is disabled.
     if cfg:
-        untxt, untxtmask = encoder(negative_prompts)
+        if images is not None and not any(negative_prompts):
+            untxt, untxtmask = torch.zeros_like(txt), txtmask
+        else:
+            untxt, untxtmask = encoder(negative_prompts)
         _, unpos, unmask = prepare(noise, untxt.shape[1], patch, untxtmask)
 
     # min_res/max_res define the (x1,y1)-(x2,y2) interpolation endpoints for `mu`.
@@ -125,12 +130,13 @@ def sample(
     ts = timesteps(x.shape[1], steps, x1, x2, y1=y1, y2=y2, mu=mu)
 
     # Euler integration of the flow ODE with CFG.
-    img = x
+    img = x.float()
     for tcurr, tprev in zip(ts[:-1], ts[1:]):
-        t = torch.full((len(img),), tcurr, dtype=img.dtype, device=img.device)
-        cond = model(img=img, context=txt, t=t, pos=pos, mask=mask)
+        t = torch.full((len(img),), tcurr, dtype=dtype, device=img.device)
+        cond = model(img=img.to(dtype), context=txt, t=t, pos=pos, mask=mask)
+        cond = cond.float()
         if cfg:
-            uncond = model(img=img, context=untxt, t=t, pos=unpos, mask=unmask)
+            uncond = model(img=img.to(dtype), context=untxt, t=t, pos=unpos, mask=unmask).float()
             v = cond + guidance * (cond - uncond)
         else:
             v = cond
@@ -145,7 +151,7 @@ def sample(
         h=height // (ae.compression * patch),
         w=width // (ae.compression * patch),
     )
-    img = ae.decode(img.to(torch.bfloat16))
+    img = ae.decode(img.to(next(ae.parameters()).dtype))
     img = img.clamp(-1, 1) * 0.5 + 0.5
     img = rearrange(img * 255.0, "b c h w -> b h w c").cpu().byte().numpy()
     return [Image.fromarray(img[i]) for i in range(len(img))]
@@ -254,13 +260,14 @@ def sample_regions(
     x2e = (maxres // align) ** 2
     ts = timesteps(x.shape[1], steps, x1e, x2e, y1=y1, y2=y2, mu=mu)
 
-    img = x
+    img = x.float()
     for tcurr, tprev in zip(ts[:-1], ts[1:]):
-        t = torch.full((1,), tcurr, dtype=img.dtype, device=img.device)
-        cond = model(img=img, context=context, t=t, pos=pos, mask=mask,
+        t = torch.full((1,), tcurr, dtype=dtype, device=img.device)
+        cond = model(img=img.to(dtype), context=context, t=t, pos=pos, mask=mask,
                      attn_mask_override=attn_override, txt_attn_override=txt_override)
+        cond = cond.float()
         if cfg:
-            uncond = model(img=img, context=untxt, t=t, pos=unpos, mask=unmask)
+            uncond = model(img=img.to(dtype), context=untxt, t=t, pos=unpos, mask=unmask).float()
             v = cond + guidance * (cond - uncond)
         else:
             v = cond
@@ -269,7 +276,7 @@ def sample_regions(
     img = rearrange(
         img, "b (h w) (c ph pw) -> b c (h ph) (w pw)", ph=patch, pw=patch, h=h_, w=w_
     )
-    img = ae.decode(img.to(torch.bfloat16))
+    img = ae.decode(img.to(next(ae.parameters()).dtype))
     img = img.clamp(-1, 1) * 0.5 + 0.5
     img = rearrange(img * 255.0, "b c h w -> b h w c").cpu().byte().numpy()
     return [Image.fromarray(img[i]) for i in range(len(img))]

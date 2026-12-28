@@ -55,7 +55,10 @@ def main() -> None:
     args = ap.parse_args()
     mult = {"structural": args.w_structural, "text": args.w_text,
             "person": args.w_person, "global": args.w_global}
-    exclude = set(json.load(open(args.exclude, encoding="utf-8"))) if args.exclude else set()
+    exclude = set()
+    if args.exclude:
+        with open(args.exclude, encoding="utf-8") as f:
+            exclude = set(json.load(f))
 
     entries: list[str] = []
     by_type = collections.Counter()
@@ -65,10 +68,7 @@ def main() -> None:
     excluded = 0
 
     with open(args.manifest, encoding="utf-8") as f:
-        for i, ln in enumerate(f):
-            ln = ln.strip()
-            if not ln:
-                continue
+        for i, ln in enumerate(line for line in f if line.strip()):
             if i in exclude:
                 excluded += 1
                 continue
@@ -96,7 +96,7 @@ def main() -> None:
         pout = 100 * by_fam_out[fam] / n_out if n_out else 0
         print(f"  {fam:>10} x{mult[fam]}:  {by_fam_in[fam]:7d} ({pin:4.1f}%)  ->  {by_fam_out[fam]:7d} ({pout:4.1f}%)")
     print(f"\nDONE manifest_lines={n_in}  excluded(held-out)={excluded}  train_list_entries={n_out}  "
-          f"(epoch grows {n_out/n_in:.2f}x) -> {args.out}")
+          f"(epoch grows {n_out/n_in if n_in else 0:.2f}x) -> {args.out}")
 
 
 if __name__ == "__main__":

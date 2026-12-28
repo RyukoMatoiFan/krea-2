@@ -25,6 +25,7 @@ from PIL import Image, ImageDraw
 
 from constants import PATCH_SIZE
 from loading import build_dit, build_encoder, build_vae
+from training_utils import adapter_optimizer
 from lora import inject_lora, lora_parameters, lora_scaled, lora_disabled, save_lora
 from precache_t2i import encode_latent, images_to_tensor, patchify
 from sampling import sample
@@ -45,6 +46,12 @@ EVAL_PROMPTS = [
     "a landscape with a small house and trees",
     "a close-up portrait of a person's face",
 ]
+
+
+def slider_step(opt, params, grad_clip):
+    if grad_clip > 0:
+        torch.nn.utils.clip_grad_norm_(params, float(grad_clip))
+    opt.step()
 
 
 def main():
@@ -81,7 +88,8 @@ def main():
         print(f"[slider] generating {s.rollouts} rollout context images @ {res}", flush=True)
         for k in range(int(s.rollouts)):
             img = sample(dit, vae, encoder, [ROLLOUT_PROMPTS[k % len(ROLLOUT_PROMPTS)]],
-                         width=res, height=res, steps=24, guidance=4.0, seed=1000 + k)[0]
+                         width=res, height=res, steps=24, guidance=4.0, seed=1000 + k,
+                         device=device, dtype=dtype)[0]
             ten = images_to_tensor(img, res, res, dtype).to(device)
             z_ctxs.append(patchify(encode_latent(vae, ten), PATCH_SIZE)[0].to(torch.float32).cpu())
     else:
@@ -134,7 +142,9 @@ def main():
                            include_txtmlp=lc.target_txtmlp,
                            variant=lc.variant)
     params = lora_parameters(adapters)
-    opt = torch.optim.AdamW(params, lr=float(cfg.optim.lr))
+    opt, scheduler = adapter_optimizer(cfg.optim, params, adapters.values())
+    if scheduler is None:
+        opt.train()
     print(f"[slider] {len(adapters)} adapters (variant={lc.variant}), "
           f"{sum(p.numel() for p in params)/1e6:.1f}M params", flush=True)
     gen = torch.Generator(device=device).manual_seed(int(cfg.runtime.seed))
@@ -161,11 +171,14 @@ def main():
             loss = loss + F.mse_loss(v_minus, target_minus)
         opt.zero_grad()
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(params, float(cfg.optim.grad_clip))
-        opt.step()
+        slider_step(opt, params, cfg.optim.grad_clip)
+        if scheduler is not None:
+            scheduler.step()
         if (step + 1) % log_every == 0:
             print(f"[slider] step {step+1}/{steps} loss {loss.item():.4f}", flush=True)
 
+    if scheduler is None:
+        opt.eval()
     name = (cfg.logging.run_name or "slider").replace("/", "_")
     out_lora = os.path.join(ckpt_dir, f"{name}_rank{rank}.safetensors")
     save_lora(adapters, out_lora, rank=rank, alpha=lc.alpha or float(rank),
@@ -188,7 +201,8 @@ def main():
             for factor in (-sc, 0.0, sc):
                 with lora_scaled(dit, factor):
                     panels.append(sample(dit, vae, encoder, [prompt], width=res, height=res,
-                                         steps=28, guidance=4.5, seed=4242 + pi)[0])
+                                         steps=28, guidance=4.5, seed=4242 + pi,
+                                         device=device, dtype=dtype)[0])
             rows.append((f"s={sc}  {prompt[:40]}", panels))
     w, h = rows[0][1][0].size
     strip = 22

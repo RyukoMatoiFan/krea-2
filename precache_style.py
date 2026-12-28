@@ -18,6 +18,7 @@ Payload: {"z_tgt","grid_h","grid_w","idx","caption","src","llm_text": image-cond
 from __future__ import annotations
 
 import argparse
+from data_io import check_failures, read_rgb
 import json
 import os
 
@@ -26,6 +27,7 @@ from PIL import Image
 
 from constants import PATCH_SIZE
 from loading import build_encoder, build_vae
+from precache_t2i import _payload_sig
 from precache_t2i import ALIGN, atomic_save, encode_latent, images_to_tensor, patchify, round_to
 from training_config import apply_runtime, dtype_of, load_config
 
@@ -79,50 +81,55 @@ def main() -> None:
     vae = build_vae(cfg, device, dtype)
     encoder = build_encoder(cfg, device, dtype)  # frozen; used to image-condition the text features
 
-    done = skipped = 0
+    done = skipped = failed = 0
     for idx, line in enumerate(lines):
         if idx % args.num_shards != args.shard:
             continue
         sp = _style_path(line)
         if "target" not in line or not sp:
             print(f"  WARN idx={idx}: missing target or style; skipping", flush=True)
-            skipped += 1
+            failed += 1
+            check_failures(done, failed)
             continue
         tgt, sty = resolve(line["target"]), resolve(sp)
         out = os.path.join(cache_dir, f"{idx:06d}.pt")
+        caption = _caption(line)
+        sig = _payload_sig(tgt, [sty], caption, res, True, system_prompt=cfg.data.text_system_prompt,
+                           encoder_id=cfg.paths.text_encoder_id, vae_id=cfg.paths.vae_id)
         if os.path.exists(out):
             try:
-                if torch.load(out, map_location="cpu", weights_only=False).get("src") == os.path.abspath(tgt):
+                if torch.load(out, map_location="cpu", weights_only=True).get("sig") == sig:
                     skipped += 1
                     continue
             except Exception:
                 pass
 
-        caption = _caption(line)
         try:
-            img = Image.open(tgt)
+            img = read_rgb(tgt)
             side = round_to(res, ALIGN)
             x = images_to_tensor(img, side, side, dtype).to(device)
             z = encode_latent(vae, x)
             z_tgt = patchify(z, PATCH_SIZE)[0].to(torch.bfloat16).cpu()  # (gh*gw, 64)
             gh = gw = side // ALIGN
-            style_img = Image.open(sty).convert("RGB")
+            style_img = read_rgb(sty)
             hiddens, mask = encoder([caption], images=[style_img])       # image-conditioned (1,L,12,2560)
             llm_text = hiddens[0][mask[0]].to(torch.bfloat16).cpu()       # (n_text, 12, 2560)
         except Exception as e:
             print(f"  WARN encode failed idx={idx} ({tgt}): {type(e).__name__} {e}; skipping", flush=True)
-            skipped += 1
+            failed += 1
+            check_failures(done, failed)
             continue
 
         atomic_save({"z_tgt": z_tgt, "grid_h": gh, "grid_w": gw, "idx": idx, "caption": caption,
-                     "src": os.path.abspath(tgt), "llm_text": llm_text}, out)
+                     "sig": sig, "src": os.path.abspath(tgt), "llm_text": llm_text}, out)
         done += 1
         if done % 25 == 0:
             print(f"  {done} cached ({skipped} skipped)", flush=True)
 
+    check_failures(done, failed, final=True)
     if done == 0 and skipped == 0:
         raise SystemExit("0 cached -- check manifest / paths")
-    print(f"DONE cached={done} skipped={skipped} -> {cache_dir}", flush=True)
+    print(f"DONE cached={done} skipped={skipped} failed={failed} -> {cache_dir}", flush=True)
 
 
 if __name__ == "__main__":

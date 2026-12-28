@@ -71,20 +71,13 @@ class LoRALinear(AdapterLinear):
 
 
 class DoRALinear(LoRALinear):
-    """Weight-decomposed adaptation: the weight is split into a magnitude and a direction, LoRA
-    adapts the direction, and the magnitude is trained separately.
-
-    ``W' = m * (W + dW) / ||W + dW||_c`` with the norm taken per input column. The magnitude starts
-    at the base weight's own column norms, so the adapter is a no-op at step 0 exactly as LoRA is.
-    Separating the two lets the update change direction without being forced to change scale, which
-    targets the low-rank regime -- at the cost of materialising the full weight each forward, since the rescaling is
-    not additive and cannot be folded into a second small matmul.
-    """
+    """Learn one magnitude per output row. Legacy files use input columns."""
 
     def __init__(self, base: nn.Linear, rank: int, alpha: float):
         super().__init__(base, rank, alpha)
         w = self._base_weight()
-        self.dora_m = nn.Parameter(w.float().norm(dim=0, keepdim=True))   # (1, in)
+        self.dora_dim = 1
+        self.dora_m = nn.Parameter(w.float().norm(dim=self.dora_dim, keepdim=True))
 
     def _base_weight(self) -> torch.Tensor:
         w = self.base.weight
@@ -99,7 +92,9 @@ class DoRALinear(LoRALinear):
         w = self._base_weight().float()
         dw = (self.scale * self.scale_mul) * (self.lora_B @ self.lora_A)
         v = w + dw
-        w_eff = self.dora_m * v / v.norm(dim=0, keepdim=True).clamp(min=1e-6)
+        m_base = w.norm(dim=self.dora_dim, keepdim=True)
+        m_eff = m_base + self.scale_mul * (self.dora_m.float() - m_base)
+        w_eff = v * (m_eff / v.norm(dim=self.dora_dim, keepdim=True).clamp_min(1e-6))
         bias = self.base.bias
         return nn.functional.linear(x, w_eff.to(x.dtype),
                                     bias.to(x.dtype) if bias is not None else None)
@@ -163,15 +158,14 @@ class LoKrLinear(AdapterLinear):
         nn.init.kaiming_uniform_(self.lokr_A, a=math.sqrt(5))
         nn.init.kaiming_uniform_(self.lokr_B2, a=math.sqrt(5))
 
-    def delta_weight(self) -> torch.Tensor:
-        return torch.kron(self.lokr_A, self.lokr_B1 @ self.lokr_B2)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x)
         if self.scale_mul == 0.0:
             return out
-        dw = self.delta_weight()
-        delta = nn.functional.linear(x.to(dw.dtype), dw)
+        # Row-major input groups: Y = A X B.T, with B itself factored.
+        grouped = x.to(self.lokr_A.dtype).unflatten(-1, (self.lokr_A.size(1), -1))
+        hidden = grouped @ self.lokr_B2.T
+        delta = ((self.lokr_A @ hidden) @ self.lokr_B1.T).flatten(-2)
         return out + (self.scale * self.scale_mul) * delta.to(out.dtype)
 
 
@@ -210,7 +204,7 @@ class OFTLinear(AdapterLinear):
                                               dtype=torch.float32))
 
     def _rotation(self) -> torch.Tensor:
-        q = self.oft_Q * (self.scale * self.scale_mul)
+        q = self.oft_Q.float() * (self.scale * self.scale_mul)
         q = q - q.transpose(-1, -2)                      # skew-symmetric
         eye = torch.eye(self.blk, device=q.device, dtype=q.dtype).expand_as(q)
         return torch.linalg.solve(eye - q, eye + q)      # Cayley -> orthogonal
@@ -280,15 +274,15 @@ class BOFTLinear(AdapterLinear):
 
         # Stride permutation: index q*blk + r -> r*n + q. Applying it between factors makes the next
         # factor's blocks span coordinates the previous factor's blocks kept apart.
-        perm = torch.arange(out_f).reshape(n, blk).t().reshape(-1)
-        total = torch.arange(out_f)
+        perm = torch.arange(out_f, device=base.weight.device).reshape(n, blk).t().reshape(-1)
+        total = torch.arange(out_f, device=base.weight.device)
         for _ in range(n_factors):
             total = total[perm]
         self.register_buffer("perm", perm, persistent=False)
         self.register_buffer("unperm", torch.argsort(total), persistent=False)
 
     def _rotations(self) -> torch.Tensor:
-        q = self.oft_Q * (self.scale * self.scale_mul)
+        q = self.oft_Q.float() * (self.scale * self.scale_mul)
         q = q - q.transpose(-1, -2)
         eye = torch.eye(self.blk, device=q.device, dtype=q.dtype).expand_as(q)
         return torch.linalg.solve(eye - q, eye + q)          # (n_factors, n_blocks, blk, blk)
@@ -512,6 +506,8 @@ def save_lora(adapters: dict, path: str, *, rank: int, alpha: float, metadata: d
     """
     sd = {}
     for name, m in adapters.items():
+        if alpha != rank:
+            sd[f"{key_prefix}.{name}.alpha"] = torch.tensor(float(alpha))
         # Keyed by the adapter's own parameter names, so plain LoRA still writes exactly
         # lora_A.weight / lora_B.weight while the variants carry their extra factors alongside.
         for pname, p in adapter_tensors(m).items():
@@ -523,7 +519,9 @@ def save_lora(adapters: dict, path: str, *, rank: int, alpha: float, metadata: d
     # Derived last: the file's declared variant is whatever the saved modules actually are, so a
     # caller passing a stale metadata["variant"] cannot mislabel a checkpoint.
     meta["variant"] = variant_of(adapters)
-    tmp = path + ".tmp"
+    if meta["variant"] == "dora":
+        meta["dora_dim"] = str(next(iter(adapters.values())).dora_dim)
+    tmp = str(path) + ".tmp"
     save_file(sd, tmp, metadata=meta)
     import os
 
@@ -553,6 +551,16 @@ def load_lora_weights(adapters: dict, path: str, *, key_prefix: str = "diffusion
                              f"{sorted(k for k, v in saved.items() if v is not None)}, "
                              f"expected {sorted(tensors)} -- variant or rank mismatch")
         with torch.no_grad():
+            if isinstance(m, DoRALinear):
+                shape = saved["dora_m"].shape
+                if shape == (m.base.out_features, 1):
+                    m.dora_dim = 1
+                elif shape == (1, m.base.in_features):
+                    m.dora_dim = 0
+                else:
+                    raise ValueError(f"Invalid DoRA magnitude shape {shape} for {name}")
+                if shape != m.dora_m.shape:
+                    m.dora_m.data = m.dora_m.new_empty(shape)
             for pname, p in tensors.items():
                 p.copy_(saved[pname].to(p.dtype))
     return missing
@@ -641,12 +649,12 @@ def lora_spec_from_state(sd: dict, meta: dict | None = None, *,
     try:
         alpha = float(meta["alpha"])
     except (KeyError, TypeError, ValueError):
-        alpha = float(rank)
+        alpha = next((float(v) for k, v in sd.items() if k.endswith(".alpha")), float(rank))
     return {"variant": variant, "rank": rank, "alpha": alpha,
             "include_txtfusion": include_txtfusion, "include_txtmlp": include_txtmlp}
 
 
-def load_lora(dit, path: str) -> dict:
+def load_lora(dit, path: str, *, text_encoder=False, scale=1.0) -> dict:
     """Inject adapters matching a saved LoRA and load its weights (frozen, for inference).
 
     Infers the variant, rank, alpha and target set from the file, so every variant this module can
@@ -658,11 +666,20 @@ def load_lora(dit, path: str) -> dict:
     sd = load_file(path)
     with safe_open(path, framework="pt") as f:
         meta = f.metadata() or {}
-    spec = lora_spec_from_state(sd, meta)
-    adapters = inject_lora(dit, spec["rank"], spec["alpha"], variant=spec["variant"],
-                           include_txtfusion=spec["include_txtfusion"],
-                           include_txtmlp=spec["include_txtmlp"])
-    missing = load_lora_weights(adapters, path)
+    prefix = "text_encoder" if text_encoder else "diffusion_model"
+    spec = lora_spec_from_state(sd, meta, key_prefix=prefix)
+    if text_encoder:
+        adapters = inject_lora_te(dit, spec["rank"], spec["alpha"], variant=spec["variant"])
+    else:
+        adapters = inject_lora(dit, spec["rank"], spec["alpha"], variant=spec["variant"],
+                               include_txtfusion=spec["include_txtfusion"],
+                               include_txtmlp=spec["include_txtmlp"])
+    missing = load_lora_weights(adapters, path, key_prefix=prefix)
+    if text_encoder and missing:
+        raise ValueError(f"TE checkpoint missing {missing} adapters")
+    for adapter in adapters.values():
+        adapter.scale_mul = scale
+        adapter.eval().requires_grad_(False)
     if missing:
         print(f"[load_lora] warning: {missing} injected adapters had no saved weights")
     print(f"[load_lora] {os.path.basename(path)}: variant={spec['variant']} rank={spec['rank']} "

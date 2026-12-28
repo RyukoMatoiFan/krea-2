@@ -64,7 +64,7 @@ def timestep_weight(
     snr = ((1.0 - tc) / tc) ** 2  # krea2: t=1 noise, so SNR = ((1-t)/t)^2
     return torch.minimum(snr, torch.full_like(snr, gamma)) / snr
   if scheme == "sigma_sqrt":
-    sigma = t.clamp(1e-4, 1.0)  # krea2: noise fraction == t
+    sigma = t.clamp(0.05, 1.0)  # krea2: noise fraction == t
     return sigma ** -2.0
   if scheme == "cosmap":
     sigma = t.clamp(0.0, 1.0)  # krea2: noise fraction == t
@@ -145,10 +145,12 @@ def noise_with_offset(shape, offset: float, *, generator=None, device=None, dtyp
   """
   noise = torch.randn(shape, generator=generator, device=device, dtype=dtype)
   if offset:
+    # Patch order is (channel, patch_height, patch_width).
+    repeats = 4 if shape[-1] == 64 else 1
     per_channel = torch.randn(
-      (shape[0], 1, shape[-1]), generator=generator, device=device, dtype=dtype
+      (shape[0], 1, shape[-1] // repeats), generator=generator, device=device, dtype=dtype
     )
-    noise = noise + offset * per_channel
+    noise = noise + offset * per_channel.repeat_interleave(repeats, dim=-1)
   return noise
 
 
@@ -236,7 +238,7 @@ def build_lr_scheduler(
   """
   def fn(step: int) -> float:
     if warmup and step < warmup:
-      return step / max(1, warmup)
+      return (step + 1) / max(1, warmup)
     if scheduler == "wsd":
       frac = min(max(decay_frac, 0.0), 1.0)
       decay_start = total_steps - int(round(frac * max(0, total_steps - warmup)))
@@ -301,6 +303,28 @@ def compute_val_loss(
 # --------------------------------------------------------------------------- #
 # Optimizer factory (adds Prodigy = auto-LR).
 # --------------------------------------------------------------------------- #
+def decay_groups(params, weight_decay, *, magnitudes=(), **options):
+  """Exclude bias, normalization vectors and DoRA magnitudes from weight decay."""
+  excluded = {id(p) for p in magnitudes}
+  decay, no_decay = [], []
+  for p in params:
+    if p.requires_grad:
+      (no_decay if p.ndim < 2 or id(p) in excluded else decay).append(p)
+  return [dict(options, params=ps, weight_decay=wd)
+          for ps, wd in ((decay, weight_decay), (no_decay, 0.0)) if ps]
+
+
+def adapter_optimizer(o, params, adapters):
+  groups = decay_groups(params, o.weight_decay,
+                        magnitudes=(m.dora_m for m in adapters if hasattr(m, "dora_m")))
+  opt = build_optimizer(o.optimizer, groups, o.lr, weight_decay=o.weight_decay)
+  if is_schedule_free(o.optimizer):
+    return opt, None
+  return opt, build_lr_scheduler(opt, scheduler=o.lr_scheduler, warmup=o.warmup,
+                                 total_steps=o.steps, min_lr_ratio=o.min_lr_ratio,
+                                 num_restarts=o.num_restarts, decay_frac=o.lr_decay_frac)
+
+
 def build_optimizer(name: str, params, lr: float, *, weight_decay: float = 0.0):
   """Build an optimizer by name: adamw | adamw8bit | prodigy | schedule_free | came.
 
@@ -375,9 +399,15 @@ class EmaModel:
     return {"decay": self.decay, "every": self.every, "shadow": self.shadow}
 
   def load_state_dict(self, sd: dict) -> None:
+    shadow = sd["shadow"]
+    if shadow.keys() != self.live.keys():
+      raise ValueError(f"EMA key mismatch: {shadow.keys() ^ self.live.keys()}")
+    for k, v in shadow.items():
+      if v.shape != self.live[k].shape:
+        raise ValueError(f"EMA shape mismatch for {k}")
     self.decay = sd.get("decay", self.decay)
     self.every = sd.get("every", self.every)
-    self.shadow = sd["shadow"]
+    self.shadow = {k: v.detach().to("cpu", torch.float32, copy=True) for k, v in shadow.items()}
 
   @torch.no_grad()
   def store(self) -> None:
@@ -447,15 +477,22 @@ def load_resume_state(path, *, optimizer, scheduler=None, gen=None, rng=None, em
   Adafactor backend (the default) wants its state on the GPU, so leave it False there.
   RNG-restore failures never abort a resume (they only affect noise reproducibility).
   """
-  blob = torch.load(path, map_location=map_location, weights_only=False)
-  optimizer.load_state_dict(blob["optimizer"])
-  if offload:
-    for st in optimizer.state.values():
-      for key in ("exp_avg", "exp_avg_sq"):
-        t = st.get(key)
-        if isinstance(t, torch.Tensor) and t.is_cuda:
-          cpu_t = t.to("cpu")
-          st[key] = cpu_t.pin_memory() if torch.cuda.is_available() else cpu_t
+  blob = torch.load(path, map_location=map_location, weights_only=True)
+  saved = blob["optimizer"]
+  if hasattr(optimizer, "step_parameter"):
+    # AdamW's default loader casts moments to parameter dtype and device. Avoid both
+    # the precision loss and a transient full GPU copy of offloaded state.
+    optimizer.load_state_dict({**saved, "state": {}})
+    for old, group in zip(saved["param_groups"], optimizer.param_groups):
+      for idx, p in zip(old["params"], group["params"]):
+        for key, value in saved["state"].get(idx, {}).items():
+          if isinstance(value, torch.Tensor) and key != "step":
+            value = value.to("cpu" if offload else p.device, torch.float32)
+            if offload and torch.cuda.is_available():
+              value = value.pin_memory()
+          optimizer.state[p][key] = value
+  else:
+    optimizer.load_state_dict(saved)
   if scheduler is not None and blob.get("scheduler") is not None:
     scheduler.load_state_dict(blob["scheduler"])
   if ema is not None and blob.get("ema") is not None:

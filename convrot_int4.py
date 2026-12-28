@@ -76,7 +76,7 @@ def quantize_int4_groups(x: torch.Tensor, group_size: int = GROUP_SIZE,
         raise ValueError(f"in_features {k} is not divisible by group_size {group_size}")
     xg = x.float().reshape(rows, k // group_size, group_size)
     lo, hi = xg.amin(dim=-1), xg.amax(dim=-1)
-    scales = ((hi - lo) / QMAX).clamp_min(1e-12)      # constant group -> code 0 and an exact minimum
+    scales = ((hi - lo) / QMAX).clamp_min(max(1e-12, torch.finfo(meta_dtype).tiny))  # constant group -> code 0 and an exact minimum
     scales, lo = scales.to(meta_dtype), lo.to(meta_dtype)
     q = torch.round((xg - lo.float().unsqueeze(-1))
                     / scales.float().unsqueeze(-1)).clamp_(0, QMAX).to(torch.uint8)
@@ -155,14 +155,14 @@ class ConvRotInt4Linear(nn.Module):
         super().__init__()
         rot = min(rot_size, largest_pow4_divisor(lin.in_features))
         q, scales, mins = quantize_int4_groups(rotate(lin.weight.data.float(), rot), group_size)
-        self.register_buffer("qdata", pack_int4(q), persistent=False)
+        self.qdata = nn.Parameter(pack_int4(q), requires_grad=False)
         # Scale and offset kept as uint8 byte views: a later ``module.to(dtype=...)`` would
         # otherwise cast them and silently change the dequantization. They are stored at
         # ``META_DTYPE`` rather than fp32 because at the default group size a 4-byte pair costs a
         # further bit per weight, while its precision is an order of magnitude finer than the 4-bit
         # grid's own error and so contributes nothing measurable.
-        self.register_buffer("scales_u8", scales.view(torch.uint8), persistent=False)
-        self.register_buffer("mins_u8", mins.view(torch.uint8), persistent=False)
+        self.scales_u8 = nn.Parameter(scales.view(torch.uint8), requires_grad=False)
+        self.mins_u8 = nn.Parameter(mins.view(torch.uint8), requires_grad=False)
         self.bias = (nn.Parameter(lin.bias.data.clone(), requires_grad=False)
                      if lin.bias is not None else None)
         self.in_features, self.out_features = lin.in_features, lin.out_features

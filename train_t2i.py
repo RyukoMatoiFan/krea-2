@@ -26,7 +26,7 @@ import torch
 from torch import Tensor
 
 from edit_geometry import centered_grid_offsets
-from training_utils import flow_loss, timestep_weight
+from training_utils import flow_loss, noise_with_offset, timestep_weight
 
 
 def strip_trigger(caption: str, trigger: str) -> str:
@@ -242,14 +242,13 @@ def t2i_training_step(
             schedule, B, device, generator, flow_cfg.timestep_weighting).float()
 
     # Noise (+ optional per-channel offset), build x_t and the velocity target in float32.
-    noise = torch.randn(z0.shape, device=device, generator=generator, dtype=torch.float32)
-    if flow_cfg.noise_offset:
-        noise = noise + flow_cfg.noise_offset
+    noise = noise_with_offset(z0.shape, flow_cfg.noise_offset, device=device, generator=generator)
     z0f = z0.float()
     tt = t.view(B, 1, 1)
     x_t = tt * noise + (1.0 - tt) * z0f
     if flow_cfg.input_perturbation:
-        x_t = x_t + flow_cfg.input_perturbation * torch.randn_like(x_t)
+        x_t = x_t + flow_cfg.input_perturbation * torch.randn(
+            x_t.shape, device=device, dtype=x_t.dtype, generator=generator)
     v_target = noise - z0f
 
     # Classifier-free guidance dropout: zero the text conditioning for dropped samples.
@@ -379,14 +378,13 @@ def edit_training_step(
         t = sample_timesteps(
             schedule, B, device, generator, flow_cfg.timestep_weighting).float()
 
-    noise = torch.randn(z0.shape, device=device, generator=generator, dtype=torch.float32)
-    if flow_cfg.noise_offset:
-        noise = noise + flow_cfg.noise_offset
+    noise = noise_with_offset(z0.shape, flow_cfg.noise_offset, device=device, generator=generator)
     z0f = z0.float()
     tt = t.view(B, 1, 1)
     x_t = tt * noise + (1.0 - tt) * z0f
     if flow_cfg.input_perturbation:
-        x_t = x_t + flow_cfg.input_perturbation * torch.randn_like(x_t)
+        x_t = x_t + flow_cfg.input_perturbation * torch.randn(
+            x_t.shape, device=device, dtype=x_t.dtype, generator=generator)
     v_target = noise - z0f
 
     ctx = context

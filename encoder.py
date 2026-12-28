@@ -136,9 +136,6 @@ class Qwen3VLConditioner(torch.nn.Module):
         """
         from transformers import AutoProcessor
 
-        if self._mm_processor is None:
-            self._mm_processor = AutoProcessor.from_pretrained(self._version)
-            self._patch_vision_patch_embed()
         # Normalise every input shape to one LIST of images per prompt.
         if not isinstance(images, (list, tuple)):
             per_prompt = [[images] for _ in text]
@@ -150,6 +147,11 @@ class Qwen3VLConditioner(torch.nn.Module):
             per_prompt = [list(per_prompt[0]) for _ in text]
         if len(per_prompt) != len(text):
             raise ValueError(f"images groups ({len(per_prompt)}) != prompts ({len(text)})")
+        if not any(per_prompt):
+            return self.forward(text)
+        if self._mm_processor is None:
+            self._mm_processor = AutoProcessor.from_pretrained(self._version)
+            self._patch_vision_patch_embed()
         chats = [
             self._mm_processor.apply_chat_template(
                 [{"role": "system", "content": self.system_prompt},
@@ -168,7 +170,13 @@ class Qwen3VLConditioner(torch.nn.Module):
             states = self.qwen(**inputs, output_hidden_states=True)
             hiddens = torch.stack([states.hidden_states[i] for i in self.select_layers], dim=2)
         mask = inputs["attention_mask"].bool()
-        row = inputs["input_ids"][0]
-        vs = (row == self.VISION_START_TOKEN_ID).nonzero()
-        start = int(vs[0]) if len(vs) else 0       # keep [vision_start .. user text]; drop system prefix
-        return hiddens[:, start:], mask[:, start:]
+        # Keep each row from its first image, or from user text for text-only rows.
+        vision = inputs["input_ids"].eq(self.VISION_START_TOKEN_ID) & mask
+        starts = torch.where(vision.any(1), vision.int().argmax(1),
+                             mask.int().argmax(1) + self.prompt_template_encode_start_idx)
+        offsets = torch.arange(mask.size(1) - int(starts.min()), device=mask.device)
+        indices = starts[:, None] + offsets
+        rows = torch.arange(len(text), device=mask.device)[:, None]
+        valid = indices < mask.size(1)
+        indices = indices.clamp_max(mask.size(1) - 1)
+        return hiddens[rows, indices], mask[rows, indices] & valid

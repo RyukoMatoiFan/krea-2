@@ -32,6 +32,9 @@ import json
 import os
 import time
 import urllib.request
+import threading
+from urllib.parse import urlsplit
+from data_io import atomic_text, read_rgb
 from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image
@@ -48,6 +51,8 @@ PROMPT = (
 def selected(image_id: str, fraction: int) -> bool:
     """Deterministic 1-in-`fraction` slice. Hashing rather than ``id % fraction`` because ids are
     often assigned sequentially, so low digits can correlate with when an image was added."""
+    if fraction <= 0:
+        raise ValueError("fraction must be positive")
     return int(hashlib.sha1(image_id.encode()).hexdigest()[:8], 16) % fraction == 0
 
 
@@ -55,7 +60,7 @@ def as_jpeg_b64(path: str, side: int) -> str:
     """Ollama refuses WebP ("Failed to load image or audio file") even for a vision-capable model,
     so the corpus format has to be transcoded on the way in. The captioner gains nothing from full
     resolution and attention is quadratic in image tokens."""
-    im = Image.open(path).convert("RGB")
+    im = read_rgb(path)
     im.thumbnail((side, side))
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=88)
@@ -81,15 +86,17 @@ def write_caption(path: str, caption: str) -> bool:
         return False
     stem = os.path.splitext(path)[0]
     tags_path, txt_path = stem + ".tags.txt", stem + ".txt"
-    # Back the tag caption up FIRST: it is the only copy, so writing the backup before the
-    # replacement means an interrupted run can never destroy one.
-    if os.path.exists(txt_path) and not os.path.exists(tags_path):
-        with io.open(txt_path, encoding="utf-8") as f:
-            original = f.read()
-        with io.open(tags_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(original)
-    with io.open(txt_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(caption + "\n")
+    # Stage the original before replacing it. Only the final tags file signals completion.
+    pending = tags_path + ".pending"
+    if not os.path.exists(tags_path) and not os.path.exists(pending):
+        original = ""
+        if os.path.exists(txt_path):
+            with io.open(txt_path, encoding="utf-8") as f:
+                original = f.read()
+        atomic_text(pending, original)
+    atomic_text(txt_path, caption + "\n")
+    if os.path.exists(pending):
+        os.replace(pending, tags_path)
     return True
 
 
@@ -113,6 +120,7 @@ def caption_ollama(path: str, args) -> str:
 
 
 def run_ollama(todo, args):
+    lock = threading.Lock()
     done = [0]
     t0 = time.time()
 
@@ -123,8 +131,9 @@ def run_ollama(todo, args):
             print(f"  WARN {os.path.basename(p)}: {type(e).__name__} {str(e)[:80]}", flush=True)
             return
         if write_caption(p, cap):
-            done[0] += 1
-            n = done[0]
+            with lock:
+                done[0] += 1
+                n = done[0]
             if n % 200 == 0:
                 el = time.time() - t0
                 rate = n / el
@@ -153,12 +162,18 @@ def run_transformers(todo, args):
 
     done, t0 = 0, time.time()
     for i in range(0, len(todo), args.batch):
-        chunk = todo[i: i + args.batch]
-        images = []
-        for p in chunk:
-            im = Image.open(p).convert("RGB")
-            im.thumbnail((args.side, args.side))
+        images, chunk = [], []
+        for p in todo[i:i + args.batch]:
+            try:
+                im = read_rgb(p)
+                im.thumbnail((args.side, args.side))
+            except Exception as exc:
+                print(f"  WARN {p}: {exc}", flush=True)
+                continue
             images.append(im)
+            chunk.append(p)
+        if not chunk:
+            continue
         msgs = [[{"role": "user", "content": [{"type": "image"},
                                               {"type": "text", "text": args.prompt}]}] for _ in chunk]
         texts = [proc.apply_chat_template(m, tokenize=False, add_generation_prompt=True)
@@ -195,10 +210,15 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    if args.fraction <= 0:
+        ap.error("--fraction must be positive")
+    url = urlsplit(args.url)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        ap.error("--url requires an HTTP or HTTPS host")
 
     files = sorted(glob.glob(os.path.join(args.images, "**", f"*.{args.ext}"), recursive=True))
     picked = [p for p in files
-              if selected(os.path.splitext(os.path.basename(p))[0], args.fraction)]
+              if selected(os.path.relpath(p, args.images).replace("\\", "/"), args.fraction)]
     todo = [p for p in picked if not os.path.exists(os.path.splitext(p)[0] + ".tags.txt")]
     print(f"corpus {len(files):,}  slice {len(picked):,} "
           f"({100 * len(picked) / max(1, len(files)):.1f}%)  remaining {len(todo):,}", flush=True)

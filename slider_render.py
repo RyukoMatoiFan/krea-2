@@ -39,7 +39,7 @@ def main():
     device, dtype = cfg.runtime.device, dtype_of(cfg)
     dit = build_dit(cfg, device, dtype, load_weights=True, train=False)
     load_lora(dit, args.lora)
-    dit = dit.to(device=device, dtype=dtype).eval()
+    dit.eval()
     encoder = build_encoder(cfg, device, dtype, train=False)
     vae = build_vae(cfg, device, dtype)
 
@@ -48,7 +48,7 @@ def main():
         panels = []
         for sc in scales:
             with lora_scaled(dit, sc):
-                panels.append(sample(dit, vae, encoder, [prompt], width=args.res, height=args.res,
+                panels.append(sample(dit, vae, encoder, [prompt], device=device, dtype=dtype, width=args.res, height=args.res,
                                      steps=args.steps, guidance=args.guidance, seed=args.seed + pi)[0])
         rows.append(panels)
         print(f"[render] {prompt[:40]} done", flush=True)

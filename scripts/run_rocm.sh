@@ -19,8 +19,8 @@ CACHE="$KREA2_TASK_DIR/cache"
 # spare that pressure is gone, and it remains the less-travelled allocator path -- exactly where a
 # silent allocation bug would live. Both names are exported so the value is unambiguous whichever
 # one the build reads.
-export PYTORCH_CUDA_ALLOC_CONF=""
-export PYTORCH_HIP_ALLOC_CONF=""
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-}"
+export PYTORCH_HIP_ALLOC_CONF="${PYTORCH_HIP_ALLOC_CONF:-}"
 
 # --- compile / kernel caches ----------------------------------------------------------------
 # Persist across runs: a cold Inductor or Triton cache costs minutes of recompilation per launch,
@@ -37,7 +37,7 @@ mkdir -p "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$MIOPEN_USER_DB_PATH"
 # Activation checkpointing trades compute for memory, so with memory to spare it is pure cost:
 # recomputing every block's forward is a substantial share of the step. Raise this if a step does
 # not fit.
-export KREA2_OPTIM__GRAD_CHECKPOINTING_BLOCKS=0
+export KREA2_OPTIM__GRAD_CHECKPOINTING_BLOCKS="${KREA2_OPTIM__GRAD_CHECKPOINTING_BLOCKS:-0}"
 
 echo "== environment"
 python - <<'PY'

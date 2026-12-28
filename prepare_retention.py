@@ -15,6 +15,7 @@ one ``img_ext``.
 from __future__ import annotations
 
 import argparse
+from data_io import atomic_output, atomic_text
 import hashlib
 import io
 import json
@@ -29,7 +30,8 @@ Image.MAX_IMAGE_PIXELS = None
 def process(job):
     rel, caption, root, out, prefix, short, long_cap, quality, shard_size = job
     src = os.path.join(root, rel)
-    stem = prefix + "_" + os.path.splitext(os.path.basename(rel))[0]
+    key = hashlib.sha1(rel.replace("\\", "/").encode()).hexdigest()[:12]
+    stem = prefix + "_" + key + "_" + os.path.splitext(os.path.basename(rel))[0]
     # Hash the name into shards rather than using a running counter: stable across reruns and
     # partial sets, so a resumed pass writes every file where it would have gone. hashlib, NOT the
     # builtin hash(): string hashing is salted per interpreter, so builtin hash would scatter the
@@ -63,11 +65,11 @@ def process(job):
                 scale = long_cap / max(w, h)
             if scale < 1.0:
                 im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
-            im.save(op, "WEBP", quality=quality, method=4)
+            with atomic_output(op) as tmp:
+                im.save(tmp, "WEBP", quality=quality, method=4)
     except Exception as e:
         return ("error:" + type(e).__name__, 0, 0)
-    with io.open(tp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(" ".join(caption.split()).strip() + "\n")
+    atomic_text(tp, " ".join(caption.split()).strip() + "\n")
     return ("ok", os.path.getsize(src), os.path.getsize(op))
 
 

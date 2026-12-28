@@ -50,10 +50,11 @@ def read_series(path: str, key: str) -> list[tuple[float, float]]:
             if key in rec and rec[key] is not None and "step" in rec:
                 try:
                     v = float(rec[key])
-                except (TypeError, ValueError):
+                    step = int(rec["step"])
+                except (TypeError, ValueError, OverflowError):
                     continue
                 if math.isfinite(v):
-                    seen[int(rec["step"])] = v
+                    seen[step] = v
     return sorted(seen.items())
 
 
@@ -77,15 +78,20 @@ def fit_b(points: list[tuple[float, float]], b_lo=0.02, b_hi=3.0, steps=400):
             continue
         a = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
         c = my - a * mx
-        if a <= 0:                                        # a<=0 means "not descending" -> reject
+        if a <= 0 or c < 0:
             continue
         sse = sum((y - (a * x + c)) ** 2 for x, y in zip(xs, ys))
         if best is None or sse < best[3]:
             best = (b, a, c, sse)
+    if best and (math.isclose(best[0], b_lo) or math.isclose(best[0], b_hi)):
+        import warnings
+        warnings.warn("b hit the search grid boundary; extrapolation is unreliable", stacklevel=2)
     return best
 
 
 def step_for_fraction(s0: float, b: float, f: float) -> float:
+    if not 0 < f < 1:
+        raise ValueError("target must be between 0 and 1")
     return s0 * (1.0 - f) ** (-1.0 / b)
 
 
@@ -98,6 +104,8 @@ def main() -> None:
     ap.add_argument("--cost-per-1k", type=float, default=0.0, help="$ per 1000 steps, for context")
     ap.add_argument("--boot", type=int, default=400, help="bootstrap resamples for the interval")
     args = ap.parse_args()
+    if not 0 < args.target < 1:
+        ap.error("target must be between 0 and 1")
 
     pts = [(s, v) for s, v in read_series(args.metrics, args.key) if s >= max(1, args.min_step)]
     if len(pts) < 6:

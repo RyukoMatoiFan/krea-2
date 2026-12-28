@@ -154,11 +154,25 @@ def r4():
     out = mmdit.attention(q, k, v, gqa=True)          # NOT under torch.compile: exercises the pin
     if not torch.isfinite(out).all():
         return FAIL, "non-finite output"
-    return PASS, f"out {tuple(out.shape)} finite"
+    mask = torch.ones(1, 1, 1, k.size(2), dtype=torch.bool, device=k.device)
+    mask[..., -1] = False
+    masked = mmdit.attention(q, k, v, mask=mask, gqa=True)
+    expected = mmdit.attention(q, k[:, :, :-1], v[:, :, :-1], gqa=True)
+    torch.testing.assert_close(masked, expected, atol=0.005, rtol=0.02)
+    return PASS, f"out {tuple(out.shape)} finite, masked matches truncated keys"
 
 
 @rung("R5 triton optimizer == eager reference")
 def r5():
+    return verify_adafactor(torch.float32)
+
+
+@rung("R5b bfloat16 triton optimizer == eager reference")
+def r5_bf16():
+    return verify_adafactor(torch.bfloat16)
+
+
+def verify_adafactor(dtype):
     """The rung that catches a SILENTLY WRONG update.
 
     Runs one Adafactor step through the Triton kernel and through the eager reference on identical
@@ -171,11 +185,11 @@ def r5():
 
     torch.manual_seed(0)
     M, N = 1024, 2048
-    p_ref = torch.randn(M, N, device="cuda", dtype=torch.float32) * 0.02
-    g = torch.randn(M, N, device="cuda", dtype=torch.float32) * 1e-3
+    p_ref = torch.randn(M, N, device="cuda", dtype=dtype) * 0.02
+    g = torch.randn(M, N, device="cuda", dtype=dtype) * 1e-3
     p_tri = p_ref.clone()
 
-    group = {"lr": 1e-5, "weight_decay": 0.0, "eps": (1e-30, 1e-3), "clip_threshold": 1.0,
+    group = {"lr": 1e-3 if dtype == torch.bfloat16 else 1e-5, "weight_decay": 0.0, "eps": (1e-30, 1e-3), "clip_threshold": 1.0,
              "decay_rate": -0.8, "beta1": None, "maximize": False, "stochastic": False}
 
     # defaultdict, not a plain dict: both implementations do `state = self.state[p]` and rely on
@@ -214,7 +228,7 @@ def main():
     args = ap.parse_args()
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-    ladder = [r0, r0b, r1, r2, r3, r3b, r4] + ([] if args.quick else [r5])
+    ladder = [r0, r0b, r1, r2, r3, r3b, r4] + ([] if args.quick else [r5, r5_bf16])
     for fn in ladder:
         if fn() == FAIL:
             print("\nstopping at first failure -- later rungs assume this one passed", flush=True)

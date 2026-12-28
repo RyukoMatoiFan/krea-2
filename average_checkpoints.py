@@ -22,6 +22,7 @@ import os
 import re
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 
@@ -71,7 +72,9 @@ def main() -> None:
     n = float(len(picked))
     out = {k: (v / n).to(dtypes[k]) for k, v in acc.items()}
     os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
-    save_file(out, args.out)
+    with safe_open(picked[-1], framework="pt") as latest:
+        save_file(out, args.out + ".tmp", metadata=latest.metadata())
+    os.replace(args.out + ".tmp", args.out)
     print("wrote %s (%.2f GB)" % (args.out, os.path.getsize(args.out) / 1e9))
     print("Validate before shipping: render the averaged model against the last-step one at the "
           "same seeds and prompts (eval_t2i.py --ckpt ...). Averaging can hurt.")

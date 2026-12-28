@@ -23,7 +23,7 @@ import os
 import torch
 from safetensors.torch import load_file
 
-from loading import build_dit, build_encoder, build_vae
+from loading import add_inference_options, apply_preset, apply_te_weights, build_dit, build_encoder, build_vae
 from lora import load_lora
 from sampling import sample
 from training_config import apply_runtime, dtype_of, load_config
@@ -48,20 +48,21 @@ def load_prompts(path):
     return prompts
 
 
-def gen(dit, vae, encoder, prompts, args):
-    return sample(dit, vae, encoder, prompts, width=args.width, height=args.height,
-                  steps=args.steps, guidance=args.guidance, seed=args.seed)
+def gen(dit, vae, encoder, prompts, args, device, dtype):
+    images = []
+    for i in range(0, len(prompts), args.batch_size):
+        images.extend(sample(dit, vae, encoder, prompts[i:i + args.batch_size],
+                             device=device, dtype=dtype, width=args.width, height=args.height,
+                             steps=args.steps, guidance=args.guidance, seed=args.seed + i, mu=args.mu))
+    return images
 
 
 def montage(prompts, base_imgs, var_imgs, base_label, var_label, out, *, cell_h=512):
     """Contact sheet: header + one [BASE | VARIANT] row per prompt (VARIANT optional)."""
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
+    from fonts import preview_font
 
-    try:
-        font = ImageFont.truetype("arial.ttf", 16)
-    except Exception:
-        font = ImageFont.load_default()
-
+    font = preview_font(16)
     cols = [(base_label, base_imgs)] + ([(var_label, var_imgs)] if var_imgs else [])
 
     def thumb(im):
@@ -98,44 +99,50 @@ def main():
     ap.add_argument("--prompts", default=None, help="txt file, one prompt per line (default: built-in set)")
     ap.add_argument("--ckpt", default=None, help="fine-tuned DiT state_dict (.safetensors)")
     ap.add_argument("--lora", default=None, help="trained LoRA adapters (.safetensors)")
-    ap.add_argument("--steps", type=int, default=28)
-    ap.add_argument("--guidance", type=float, default=4.5)
+    ap.add_argument("--batch-size", type=int, default=4)
+    add_inference_options(ap)
     ap.add_argument("--width", type=int, default=1024)
     ap.add_argument("--height", type=int, default=1024)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="eval_montage.png")
     args = ap.parse_args()
+    if args.batch_size <= 0:
+        ap.error("--batch-size must be positive")
     if args.ckpt and args.lora:
         raise SystemExit("pass at most one of --ckpt / --lora")
 
     cfg = load_config(args.config)
+    apply_preset(cfg, args)
     apply_runtime(cfg)
     device, dtype = cfg.runtime.device, dtype_of(cfg)
     prompts = load_prompts(args.prompts)
 
-    # BASE column: always the Raw model.
+    # BASE column: selected base weights.
     dit = build_dit(cfg, device, dtype, load_weights=True, train=False)
     encoder = build_encoder(cfg, device, dtype, train=False)
     vae = build_vae(cfg, device, dtype)
     print(f"generating BASE: {len(prompts)} prompts", flush=True)
-    base_imgs = gen(dit, vae, encoder, prompts, args)
+    base_imgs = gen(dit, vae, encoder, prompts, args, device, dtype)
 
     # VARIANT column: mutate the same DiT in place to avoid a second resident model copy.
     var_imgs, var_label = None, None
     if args.lora:
         load_lora(dit, args.lora)
-        dit = dit.to(device=device, dtype=dtype).eval()
+        dit.eval()
         var_label = f"LoRA: {os.path.basename(args.lora)}"
     elif args.ckpt:
         dit.load_state_dict(load_file(args.ckpt), strict=True)
         dit = dit.to(device=device, dtype=dtype).eval()
         var_label = f"ckpt: {os.path.basename(args.ckpt)}"
+    if args.te_ckpt or args.te_lora:
+        apply_te_weights(encoder, args)
+        var_label = " + ".join(filter(None, (var_label, "TE")))
     if var_label:
         torch.cuda.empty_cache()
         print(f"generating VARIANT ({var_label})", flush=True)
-        var_imgs = gen(dit, vae, encoder, prompts, args)
+        var_imgs = gen(dit, vae, encoder, prompts, args, device, dtype)
 
-    montage(prompts, base_imgs, var_imgs, "BASE (raw)", var_label, args.out)
+    montage(prompts, base_imgs, var_imgs, f"BASE ({args.preset or cfg.paths.dit_file})", var_label, args.out)
 
 
 if __name__ == "__main__":

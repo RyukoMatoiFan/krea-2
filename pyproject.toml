@@ -12,7 +12,14 @@ dependencies = [
     "einops>=0.7.0",
     "diffusers>=0.35.0",
     "click>=8.4.1",
+    "pyyaml",
+    "huggingface-hub",
+    "numpy",
 ]
+
+[project.optional-dependencies]
+train = ["tensorboard", "wandb", "triton; sys_platform == 'linux'"]
+dev = ["pytest", "ruff"]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

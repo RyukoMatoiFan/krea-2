@@ -52,7 +52,7 @@ def copy_stochastic_(target: Tensor, source: Tensor) -> None:
   )
   result.add_(source.view(dtype=torch.int32))
   result.bitwise_and_(-65536)  # zero the low 16 mantissa bits (FFFF0000)
-  target.copy_(result.view(dtype=torch.float32))
+  target.copy_(torch.where(source.isnan(), source, result.view(dtype=torch.float32)))
   del result
 
 
@@ -91,7 +91,7 @@ def add_stochastic_(inp: Tensor, other: Tensor, alpha: float = 1.0,
 # Per-parameter AdamW step (fused back pass entry point)
 # --------------------------------------------------------------------------- #
 @torch.no_grad()
-def step_adamw_parameter(self, p: Tensor, group: dict, i: int) -> None:
+def step_adamw_parameter(self, p: Tensor, group: dict, i: int, *, valid=None) -> None:
   """AdamW update for a SINGLE parameter ``p``. Called from the grad hook.
 
   With ``self.offload_states`` the moment buffers live in CPU RAM (fp32): the grad is
@@ -106,15 +106,15 @@ def step_adamw_parameter(self, p: Tensor, group: dict, i: int) -> None:
   state = self.state[p]
 
   if len(state) == 0:
-    state["step"] = torch.tensor(0.0, dtype=torch.float32)
+    state["step"] = torch.zeros((), device=p.device if valid is not None and not offload else "cpu")
     if offload:  # fp32 moments pinned in CPU RAM (2 x params x 4 bytes)
       state["exp_avg"] = torch.zeros(p.shape, dtype=torch.float32, device="cpu",
                                      pin_memory=p.is_cuda)
       state["exp_avg_sq"] = torch.zeros(p.shape, dtype=torch.float32, device="cpu",
                                         pin_memory=p.is_cuda)
     else:
-      state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-      state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+      state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32, memory_format=torch.preserve_format)
+      state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32, memory_format=torch.preserve_format)
 
   exp_avg = state["exp_avg"]
   exp_avg_sq = state["exp_avg_sq"]
@@ -123,6 +123,28 @@ def step_adamw_parameter(self, p: Tensor, group: dict, i: int) -> None:
   grad = p.grad
   if group["maximize"]:
     grad = -grad
+
+  if valid is not None and not offload:
+    # Keep both the bias-correction clock and the entire update conditional on device.
+    step = torch.as_tensor(state["step"], device=p.device, dtype=torch.float32) + valid
+    state["step"] = step
+    safe_step = step.clamp_min(1)
+    g = grad.float()
+    exp_avg.copy_(torch.where(valid, exp_avg.lerp(g, 1 - beta1), exp_avg))
+    exp_avg_sq.copy_(torch.where(valid, exp_avg_sq.mul(beta2).addcmul_(g, g, value=1-beta2),
+                                 exp_avg_sq))
+    denom = (exp_avg_sq / (1 - beta2 ** safe_step)).sqrt_().add_(group["eps"])
+    delta = (exp_avg / denom) * (-group["lr"] / (1 - beta1 ** safe_step))
+    if group["weight_decay"]:
+      delta.add_(p.float(), alpha=-group["lr"] * group["weight_decay"])
+    apply_delta(self, p, torch.where(valid, delta, 0.0))
+    return
+  if offload:
+    # Queue the flag before the mandatory blocking gradient copy on the same stream.
+    host_valid = valid.to("cpu", non_blocking=True) if valid is not None else None
+    g = grad.to("cpu", torch.float32)
+    if host_valid is not None and not host_valid:
+      return
 
   # int(...) is load-bearing: AdamW.__setstate__ re-tensorizes 'step' on resume, so a
   # bare state['step'] + 1 would yield a tensor step_size that breaks addcdiv_. Forcing
@@ -143,7 +165,6 @@ def step_adamw_parameter(self, p: Tensor, group: dict, i: int) -> None:
   sr = p.dtype == torch.bfloat16 and getattr(self, "stochastic_rounding", False)
 
   if offload:
-    g = grad.to("cpu", torch.float32)              # one small grad transfer down
     exp_avg.lerp_(g, 1 - beta1)
     exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1 - beta2)
     denom = (exp_avg_sq.sqrt() / bias_correction2_sqrt).add_(group["eps"])
@@ -156,6 +177,7 @@ def step_adamw_parameter(self, p: Tensor, group: dict, i: int) -> None:
         p.mul_(decay)
       p.add_(delta_gpu)
   else:
+    grad = grad.float()
     exp_avg.lerp_(grad, 1 - beta1)
     exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
     denom = (exp_avg_sq.sqrt() / bias_correction2_sqrt).add_(group["eps"])
@@ -174,7 +196,7 @@ def step_adamw_parameter(self, p: Tensor, group: dict, i: int) -> None:
 # per 2D weight instead of the full matrix). Stochastic rounding for bf16 weights.
 # --------------------------------------------------------------------------- #
 @torch.no_grad()
-def step_adafactor_parameter(self, p: Tensor, group: dict, i: int) -> None:
+def step_adafactor_parameter(self, p: Tensor, group: dict, i: int, *, valid=None) -> None:
   """Adafactor update for a SINGLE parameter (fused-backward hook). On-GPU state."""
   if p.grad is None:
     return
@@ -186,36 +208,35 @@ def step_adafactor_parameter(self, p: Tensor, group: dict, i: int) -> None:
   state = self.state[p]
   factored = g.dim() >= 2
   if len(state) == 0:
-    state["step"] = 0
+    state["step"] = torch.zeros((), device=p.device) if valid is not None else 0
     if factored:
       state["exp_avg_sq_row"] = torch.zeros(g.shape[:-1], device=p.device, dtype=torch.float32)
       state["exp_avg_sq_col"] = torch.zeros(g.shape[:-2] + g.shape[-1:], device=p.device, dtype=torch.float32)
     else:
       state["exp_avg_sq"] = torch.zeros_like(g)
 
-  state["step"] += 1
-  step = state["step"]
+  step = advance_step(state, p, valid)
   eps1, eps2, clip_threshold, decay_rate = 1e-30, 1e-3, 1.0, 0.8
   beta2t = 1.0 - step ** (-decay_rate)
   upd_sq = g * g + eps1
 
   if factored:
     row, col = state["exp_avg_sq_row"], state["exp_avg_sq_col"]
-    row.mul_(beta2t).add_(upd_sq.mean(dim=-1), alpha=1.0 - beta2t)
-    col.mul_(beta2t).add_(upd_sq.mean(dim=-2), alpha=1.0 - beta2t)
+    update_moment(row, upd_sq.mean(dim=-1), beta2t, valid)
+    update_moment(col, upd_sq.mean(dim=-2), beta2t, valid)
     r_factor = (row / row.mean(dim=-1, keepdim=True)).rsqrt_().unsqueeze(-1)
     c_factor = col.unsqueeze(-2).rsqrt()
     upd = g * r_factor * c_factor
   else:
     eas = state["exp_avg_sq"]
-    eas.mul_(beta2t).add_(upd_sq, alpha=1.0 - beta2t)
+    update_moment(eas, upd_sq, beta2t, valid)
     upd = g * eas.rsqrt()
 
   # RMS clip (keeps the update scale bounded) + relative (parameter-scaled) LR.
-  rms = float(upd.pow(2).mean().sqrt())
-  upd = upd / max(1.0, rms / clip_threshold)
-  p_rms = float(p.detach().to(torch.float32).pow(2).mean().sqrt())
-  lr_t = group["lr"] * max(eps2, p_rms)
+  rms = upd.square().mean().sqrt()
+  upd = upd / (rms / clip_threshold).clamp_min(1.0)
+  p_rms = p.detach().float().square().mean().sqrt()
+  lr_t = group["lr"] * p_rms.clamp_min(eps2)
   delta = upd.mul_(-lr_t)
 
   # Decoupled weight decay (AdamW-style), applied to the parameter rather than the gradient so it
@@ -224,10 +245,50 @@ def step_adafactor_parameter(self, p: Tensor, group: dict, i: int) -> None:
   if wd:
     delta = delta.add_(p.to(delta.dtype), alpha=-group["lr"] * wd)
 
+  apply_delta(self, p, delta if valid is None else torch.where(valid, delta, 0.0))
+
+
+def advance_step(state, p, valid):
+  if valid is None:
+    state["step"] = int(state["step"]) + 1
+    return state["step"]
+  state["step"] = torch.as_tensor(state["step"], device=p.device, dtype=torch.float32) + valid
+  return state["step"].clamp_min(1)
+
+
+def update_moment(moment, value, beta, valid):
+  if valid is None:
+    moment.mul_(beta).add_(value, alpha=1.0 - beta)
+  else:
+    moment.copy_(torch.where(valid, moment * beta + value * (1 - beta), moment))
+
+
+def apply_delta(self, p, delta):
   if p.dtype == torch.bfloat16 and getattr(self, "stochastic_rounding", False):
     add_stochastic_(p, delta)
   else:
-    p.add_(delta.to(p.dtype))
+    # Match the fused kernel: round once after adding the fp32 update.
+    p.copy_(delta.add_(p))
+
+
+def load_fused_state_dict(self, state_dict):
+  """Validate groups with AdamW without casting the saved moments to parameter dtype."""
+  AdamW.load_state_dict(self, {**state_dict, "state": {}})
+  saved = state_dict.get("state", {})
+  offload = self.offload_states
+  for old, group in zip(state_dict["param_groups"], self.param_groups):
+    for index, p in zip(old["params"], group["params"]):
+      for key, value in saved.get(index, {}).items():
+        if isinstance(value, Tensor):
+          if key == "step":
+            value = value.detach().clone()
+          else:
+            value = value.detach().to("cpu" if offload else p.device, torch.float32).clone()
+            if offload and p.is_cuda and torch.cuda.is_available():
+              value = value.pin_memory()
+        self.state[p][key] = value
+  if hasattr(self, "_sr_seed") and "_sr_seed" in state_dict:
+    self._sr_seed = int(state_dict["_sr_seed"])
 
 
 def build_fused_adafactor(params, lr: float, *, weight_decay: float = 0.0,
@@ -242,6 +303,7 @@ def build_fused_adafactor(params, lr: float, *, weight_decay: float = 0.0,
   opt = AdamW(params, lr=lr, weight_decay=weight_decay, foreach=False, fused=False)
   opt.stochastic_rounding = stochastic_rounding
   opt.offload_states = False
+  opt.load_state_dict = load_fused_state_dict.__get__(opt, AdamW)
   opt.step_parameter = step_adafactor_parameter.__get__(opt, AdamW)
   return opt
 
@@ -251,6 +313,7 @@ def patch_adamw(optimizer: AdamW, stochastic_rounding: bool = True,
   """Add ``step_parameter`` to a stock ``torch.optim.AdamW`` for the fused back pass."""
   optimizer.stochastic_rounding = stochastic_rounding
   optimizer.offload_states = offload_states
+  optimizer.load_state_dict = load_fused_state_dict.__get__(optimizer, AdamW)
   optimizer.step_parameter = step_adamw_parameter.__get__(optimizer, AdamW)
   return optimizer
 

@@ -24,6 +24,7 @@ Cache payload per example (``<idx:06d>.pt``):
 from __future__ import annotations
 
 import argparse
+from data_io import check_failures, read_rgb
 import json
 import os
 import re
@@ -34,72 +35,12 @@ from PIL import Image
 from constants import PATCH_SIZE
 from edit_geometry import prepare_reference_image
 from loading import build_encoder, build_vae
+from precache_t2i import _payload_sig
 from precache_t2i import ALIGN, atomic_save, encode_latent, images_to_tensor, patchify, round_to
 from training_config import apply_runtime, dtype_of, load_config
 from training_utils import aspect_buckets, nearest_bucket
 
 _GROUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-
-
-def _stat_id(path: str) -> str:
-    """size+mtime as a content proxy. A full content hash over the whole dataset costs more than the
-    encode it protects; size+mtime catches an edited or replaced file, which is the real risk."""
-    try:
-        st = os.stat(path)
-        return f"{st.st_size}:{int(st.st_mtime)}"
-    except OSError:
-        return "missing"
-
-
-def _payload_sig(
-    tgt: str,
-    refs: list,
-    caption: str,
-    res: int,
-    cache_text: bool,
-    *,
-    annotations: dict | None = None,
-    system_prompt: str = "",
-    encoder_id: str = "",
-    vae_id: str = "",
-    aspect_bucketing: bool = False,
-    bucket_pixels: int = 0,
-    num_buckets: int = 9,
-    edit_ref_geometry: str = "square",
-    fit_ref_crop_tolerance: float = 0.08,
-) -> str:
-    """Fingerprint of everything a cached payload depends on.
-
-    Reference ORDER is significant (each reference occupies its own RoPE frame, so swapping two
-    references is a different training example), which is why this hashes the ordered list rather
-    than a set.
-
-    Includes the PRODUCERS of the payload, not just its inputs: the text encoder identity and system
-    prompt (they determine cached text), the VAE identity (it determines every latent), and file
-    size+mtime (an image can be replaced in place). Hashing only path strings would not detect
-    changes to producer settings when every input path stays identical.
-    """
-    import hashlib
-
-    h = hashlib.sha256()
-    h.update(os.path.abspath(tgt).encode("utf-8"))
-    h.update(_stat_id(tgt).encode("utf-8"))
-    for r in refs:                       # ordered on purpose
-        h.update(b"\x00")
-        h.update(os.path.abspath(r).encode("utf-8"))
-        h.update(_stat_id(r).encode("utf-8"))
-    h.update(b"\x01")
-    h.update((caption or "").encode("utf-8"))
-    h.update(
-        f"|res={int(res)}|text={bool(cache_text)}|aspect={bool(aspect_bucketing)}"
-        f"|bucket_pixels={int(bucket_pixels)}|num_buckets={int(num_buckets)}"
-        f"|ref_geometry={edit_ref_geometry}|fit_tol={float(fit_ref_crop_tolerance):.8g}"
-        .encode("utf-8"))
-    h.update(f"|sys={system_prompt}|enc={encoder_id}|vae={vae_id}".encode("utf-8"))
-    if annotations:
-        h.update(b"|annotations=")
-        h.update(json.dumps(annotations, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    return h.hexdigest()[:32]
 
 
 def _caption(line: dict) -> str:
@@ -183,14 +124,15 @@ def main() -> None:
     vae = build_vae(cfg, device, dtype)
     encoder = build_encoder(cfg, device, dtype) if args.cache_text else None
 
-    done = skipped = 0
+    done = skipped = failed = 0
     for idx, line in enumerate(lines):
         if idx % args.num_shards != args.shard:
             continue
         refs = [resolve(r) for r in _refs_of(line)]
         if "target" not in line or not refs:
             print(f"  WARN idx={idx}: missing target or refs; skipping", flush=True)
-            skipped += 1
+            failed += 1
+            check_failures(done, failed)
             continue
         tgt = resolve(line["target"])
         caption = _caption(line)
@@ -198,7 +140,8 @@ def main() -> None:
             annotations = _annotations_of(line)
         except ValueError as e:
             print(f"  WARN idx={idx}: {e}; skipping", flush=True)
-            skipped += 1
+            failed += 1
+            check_failures(done, failed)
             continue
         # The payload depends on the target, the ORDERED references, the caption and the
         # resolution -- validating only the target path lets a changed reference order, an added
@@ -215,7 +158,7 @@ def main() -> None:
         out = os.path.join(cache_dir, f"{idx:06d}.pt")
         if os.path.exists(out):  # content-aware skip
             try:
-                prev = torch.load(out, map_location="cpu", weights_only=False)
+                prev = torch.load(out, map_location="cpu", weights_only=True)
                 if prev.get("sig") == sig:
                     skipped += 1
                     continue
@@ -228,7 +171,7 @@ def main() -> None:
                 pass
 
         try:
-            target_image = Image.open(tgt).convert("RGB")
+            target_image = read_rgb(tgt)
             if buckets is not None:
                 target_h, target_w = nearest_bucket(
                     target_image.width, target_image.height, buckets)
@@ -239,7 +182,7 @@ def main() -> None:
             ref_payload = []
             for r in refs:
                 ref_image = prepare_reference_image(
-                    Image.open(r),
+                    read_rgb(r),
                     (target_w, target_h),
                     geometry=cfg.data.edit_ref_geometry,
                     align=ALIGN,
@@ -248,28 +191,30 @@ def main() -> None:
                 rt, rgh, rgw = _encode_image(
                     vae, ref_image, ref_image.width, ref_image.height, device, dtype)
                 ref_payload.append({"tokens": rt, "grid_h": rgh, "grid_w": rgw})
+            payload = {"z_tgt": z_tgt, "grid_h": gh, "grid_w": gw, "idx": idx,
+                       "caption": caption, "src": os.path.abspath(tgt), "refs": ref_payload,
+                       "ref_paths": [os.path.abspath(r) for r in refs],  # source pixels for optional VLM cond
+                       "edit_ref_geometry": cfg.data.edit_ref_geometry,
+                       "sig": sig}  # fingerprint of everything the payload depends on (see the skip check)
+            payload.update(annotations)
+            if args.cache_text:
+                hiddens, mask = encoder([caption])
+                payload["llm_text"] = hiddens[0][mask[0]].to(torch.bfloat16).cpu()
         except Exception as e:
             print(f"  WARN encode failed idx={idx} ({tgt}): {type(e).__name__} {e}; skipping", flush=True)
-            skipped += 1
+            failed += 1
+            check_failures(done, failed)
             continue
 
-        payload = {"z_tgt": z_tgt, "grid_h": gh, "grid_w": gw, "idx": idx,
-                   "caption": caption, "src": os.path.abspath(tgt), "refs": ref_payload,
-                   "ref_paths": [os.path.abspath(r) for r in refs],  # source pixels for optional VLM cond
-                   "edit_ref_geometry": cfg.data.edit_ref_geometry,
-                   "sig": sig}  # fingerprint of everything the payload depends on (see the skip check)
-        payload.update(annotations)
-        if args.cache_text:
-            hiddens, mask = encoder([caption])
-            payload["llm_text"] = hiddens[0][mask[0]].to(torch.bfloat16).cpu()
         atomic_save(payload, out)
         done += 1
         if done % 25 == 0:
             print(f"  {done} cached ({skipped} skipped)", flush=True)
 
+    check_failures(done, failed, final=True)
     if done == 0 and skipped == 0:
         raise SystemExit("0 cached -- check manifest / paths")
-    print(f"DONE cached={done} skipped={skipped} -> {cache_dir}", flush=True)
+    print(f"DONE cached={done} skipped={skipped} failed={failed} -> {cache_dir}", flush=True)
 
 
 if __name__ == "__main__":

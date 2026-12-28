@@ -41,13 +41,14 @@ _IMG_CACHE = {}  # {path: (mtime, PIL.Image)} -- decode a contact sheet once per
 # Composed edit "cards" (one whole image per example: prompt header + 2x2 labelled tiles on black).
 # Built once per (sheet, mtime) for all examples so a gallery load decodes the big sheet a single time.
 _CARD_CACHE = {}  # {"_key": (path, mtime), k: png_bytes}
+_IMG_LOCK = threading.Lock()
+_FONT_LOCK = threading.Lock()
 _CARD_LOCK = threading.Lock()
 _FONT_CACHE = {}  # {size: PIL.ImageFont}
 
 _PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__TITLE__ · krea2</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <style>
  :root{
    --bg:#0a0c10; --panel:#11151c; --panel2:#161b24; --line:#222a36;
@@ -81,7 +82,7 @@ _PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px 10px}
  .card h3{margin:0 0 8px;font-size:12px;font-weight:600;color:var(--mut);
    text-transform:uppercase;letter-spacing:.6px}
- canvas{max-height:230px}
+ svg{width:100%;max-height:250px}
  .ebars{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:5px 18px;margin:2px 2px 6px}
  .ebar{display:flex;align-items:center;gap:8px;font-size:11.5px}
  .ebar .nm{flex:0 0 46%;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -153,14 +154,17 @@ _PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 </header>
 <div class="wrap">
  <div class="charts">
-  <div class="card"><h3>loss &amp; val</h3><canvas id="loss"></canvas></div>
-  <div class="card"><h3>grad norm (DiT / TE)</h3><canvas id="gnorm"></canvas></div>
-  <div class="card"><h3>peak VRAM (GB)</h3><canvas id="vram"></canvas></div>
-  <div class="card"><h3>sec / step</h3><canvas id="speed"></canvas></div>
+  <div class="card"><h3>loss &amp; val</h3><svg viewBox="0 0 540 208" id="loss"></svg></div>
+  <div class="card"><h3>grad norm (DiT / TE)</h3><svg viewBox="0 0 540 208" id="gnorm"></svg></div>
+  <div class="card"><h3>peak VRAM (GB)</h3><svg viewBox="0 0 540 208" id="vram"></svg></div>
+  <div class="card"><h3>sec / step</h3><svg viewBox="0 0 540 208" id="speed"></svg></div>
+  <div class="card"><h3>learning rate</h3><svg viewBox="0 0 540 208" id="lr"></svg></div>
+  <div class="card"><h3>preservation loss</h3><svg viewBox="0 0 540 208" id="dop"></svg></div>
+  <div class="card"><h3>eval score</h3><svg viewBox="0 0 540 208" id="eval_score"></svg></div>
  </div>
  <div class="sech" id="evalhdr" style="display:none"><h2>Held-out edit eval</h2><span class="muted" id="ecount"></span></div>
  <div class="charts" id="evalwrap" style="display:none">
-  <div class="card" style="grid-column:1/-1"><h3>edit-success rate vs step — <b>overall</b> + family groups (judged on the held-out set)</h3><canvas id="evalc"></canvas></div>
+  <div class="card" style="grid-column:1/-1"><h3>edit-success rate vs step — <b>overall</b> + family groups (judged on the held-out set)</h3><svg viewBox="0 0 540 208" id="evalc"></svg></div>
  </div>
  <div class="ebars" id="ebars"></div>
  <div class="sech"><h2>Samples</h2><span class="muted" id="scount"></span>
@@ -185,28 +189,35 @@ const TOTAL=__TOTAL__;
 const esc=s=>(s+'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt=s=>{s=Math.max(0,Math.round(s));const h=(s/3600|0),mn=((s%3600)/60|0),se=s%60;
  return (h?h+'h ':'')+(mn<10&&h?'0':'')+mn+'m '+(se<10?'0':'')+se+'s';};
-const gridCfg=(extra={})=>({type:'line',data:{datasets:[]},options:{animation:false,responsive:true,
- interaction:{intersect:false,mode:'index'},
- scales:{x:{type:'linear',title:{display:true,text:'step',color:'#8a94a6'},grid:{color:'#1b2230'},ticks:{color:'#8a94a6'}},
-  y:{grid:{color:'#1b2230'},ticks:{color:'#8a94a6'}}},
- plugins:{legend:{display:!!extra.legend,labels:{color:'#e7ecf3',boxWidth:10,usePointStyle:true}}}}});
-const ds=(label,color,fill=false)=>({label,data:[],borderColor:color,
- backgroundColor:fill?color+'22':color,pointRadius:0,borderWidth:2,tension:.25,fill});
-const loss=new Chart(document.getElementById('loss'),gridCfg({legend:true}));
-loss.data.datasets=[
- {label:'loss (raw)',data:[],borderColor:'#6ea8fe44',backgroundColor:'#6ea8fe44',pointRadius:0,borderWidth:1,tension:.2},
- {label:'loss (ema)',data:[],borderColor:'#6ea8fe',backgroundColor:'#6ea8fe',pointRadius:0,borderWidth:2,tension:.25},
- {label:'val',data:[],borderColor:'#e3b341',backgroundColor:'#e3b341',pointRadius:0,borderWidth:2.5,tension:.25},
-];
-const gnorm=new Chart(document.getElementById('gnorm'),gridCfg({legend:true}));
-gnorm.data.datasets=[ds('DiT','#6ea8fe'),ds('TE','#d2a8ff')];
-const vram=new Chart(document.getElementById('vram'),gridCfg());vram.data.datasets=[ds('vram','#f2756b',true)];
-const speed=new Chart(document.getElementById('speed'),gridCfg());speed.data.datasets=[ds('s/step','#56d364')];
-const evalCfg=gridCfg({legend:true});evalCfg.options.scales.y.min=0;evalCfg.options.scales.y.max=1;
-evalCfg.options.scales.y.ticks.callback=v=>Math.round(v*100)+'%';
-const evalc=new Chart(document.getElementById('evalc'),evalCfg);
-const EG=[['overall','#ffffff',3],['global/style','#56d364',2],['structural','#6ea8fe',2],['person','#d2a8ff',2],['text','#f2756b',2]];
-evalc.data.datasets=EG.map(([l,c,w])=>({label:l,data:[],borderColor:c,backgroundColor:c,pointRadius:2,borderWidth:w,tension:.2,spanGaps:true}));
+const EG=[['overall','#ffffff'],['global/style','#56d364'],['structural','#6ea8fe'],['person','#d2a8ff'],['text','#f2756b']];
+function plot(id,rows,series){
+ const curves=series.map(([key,color])=>[key,color,rows.filter(r=>Number.isFinite(r.step)&&Number.isFinite(r[key]))]);
+ let left=Infinity,right=-Infinity,low=Infinity,high=-Infinity;
+ for(const [key,,points] of curves)for(const r of points){
+  left=Math.min(left,r.step);right=Math.max(right,r.step);
+  low=Math.min(low,r[key]);high=Math.max(high,r[key]);
+ }
+ const el=G(id);
+ if(!Number.isFinite(left)){el.innerHTML='<text x="220" y="106" fill="#8a94a6">No data</text>';return;}
+ const x=v=>74+450*((v-left)/(right-left||1));
+ const span=high-low;
+ const y=v=>high===low?103:172-138*(Number.isFinite(span)
+  ? (v-low)/span : (v/2-low/2)/(high/2-low/2));
+ const label=(a,b,v,c='#8a94a6')=>`<text x="${a}" y="${b}" font-size="12" fill="${c}">${esc(v)}</text>`;
+ let svg=label(74,195,left)+(left===right?'':label(477,195,right));
+ for(let i=0;i<=(high===low?0:4);i++){
+  const v=Number.isFinite(span)?low+(span/4)*i:low*((4-i)/4)+high*(i/4);
+  svg+=`<path d="M74 ${y(v)}h450" stroke="#293342"/>`+label(0,y(v)+4,v.toPrecision(3));
+ }
+ curves.forEach(([key,c,points],i)=>{
+  svg+=label(74+i*450/series.length,16,key,c);
+  if(!points.length)return;
+  const last=points.at(-1);
+  svg+=`<polyline fill="none" stroke="${c}" stroke-width="1.8" points="${points.map(r=>x(r.step)+','+y(r[key])).join(' ')}"/>
+   <circle cx="${x(last.step)}" cy="${y(last[key])}" r="3" fill="${c}"><title>${esc(last.step)} · ${last[key]}</title></circle>`;
+ });
+ el.innerHTML=svg;
+}
 const chip=(k,v,cls='')=>`<span class="chip ${cls}"><span class="k">${k}</span><b>${v}</b></span>`;
 
 let STEPS=[], curStep=null, pinned=false, data={items:[]}, lastKey='', CARDS=[];
@@ -255,7 +266,7 @@ function tog(wrap){
 function zoom(f){
  G('lbrow').innerHTML=`<figure class="lbfig"><img class="lbimg" src="${esc(f.dataset.prev)}"><figcaption><span class="tg" style="color:#6ea8fe">PREVIEW</span></figcaption></figure>`
   +(f.dataset.base?`<figure class="lbfig"><img class="lbimg" src="${esc(f.dataset.base)}"><figcaption><span class="tg" style="color:#e3b341">BASE</span></figcaption></figure>`:'');
- G('lbcap').innerHTML=`#${f.dataset.idx} · step ${(data.step||0).toLocaleString()} — ${esc(f.dataset.prompt||'')}`
+ G('lbcap').innerHTML=`#${f.dataset.idx} · step ${esc((data.step||0).toLocaleString())} — ${esc(f.dataset.prompt||'')}`
    +(f.dataset.base?'':' <span style="color:#f2756b">(no base sample)</span>');
  G('lb').classList.add('on');
 }
@@ -286,20 +297,24 @@ async function pollMetrics(){
  try{
   const m=await (await fetch('api/metrics')).json();
   if(!m.length)return;
-  const lr_=m.filter(r=>r.loss!=null);
-  loss.data.datasets[0].data=lr_.map(r=>({x:r.step,y:r.loss}));
-  let e=null;const ema=[];for(const r of lr_){e=e==null?r.loss:e*0.9+r.loss*0.1;ema.push({x:r.step,y:e});}
-  loss.data.datasets[1].data=ema;
-  loss.data.datasets[2].data=m.filter(r=>r.val_loss!=null).map(r=>({x:r.step,y:r.val_loss}));
-  gnorm.data.datasets[0].data=m.filter(r=>r.dit_grad_norm!=null).map(r=>({x:r.step,y:r.dit_grad_norm}));
-  gnorm.data.datasets[1].data=m.filter(r=>r.te_grad_norm!=null).map(r=>({x:r.step,y:r.te_grad_norm}));
-  vram.data.datasets[0].data=m.map(r=>({x:r.step,y:r.peak_gb}));
-  speed.data.datasets[0].data=m.map(r=>({x:r.step,y:r.s_per_step}));
-  loss.update();gnorm.update();vram.update();speed.update();
+  let ema=null;
+  for(const r of m)if(Number.isFinite(r.loss))r.ema=ema=ema==null?r.loss:ema*.9+r.loss*.1;
+  plot('loss',m,[['loss','#526990'],['ema','#6ea8fe'],['val_loss','#e3b341']]);
+  plot('gnorm',m,[['dit_grad_norm','#6ea8fe'],['te_grad_norm','#d2a8ff']]);
+  plot('vram',m,[['peak_gb','#f2756b']]);
+  plot('speed',m,[['s_per_step','#56d364']]);
+  for(const key of ['lr','dop'])plot(key,m,[[key,'#6ea8fe']]);
+  const names=new Set();
+  const scores=m.filter(r=>r.eval_score!=null).map(({step,eval_score})=>{
+   const values=typeof eval_score==='object'?eval_score:{eval_score};
+   for(const k of Object.keys(values))if(k!=='step'&&Number.isFinite(values[k]))names.add(k);
+   return {...values,step};
+  });
+  plot('eval_score',scores,Array.from(names,(key,i)=>[key,EG[i%EG.length][1]]));
   const last=m[m.length-1],step=last.step||0,total=TOTAL||last.total||0;
   const vals=m.filter(r=>r.val_loss!=null),sps=last.s_per_step||0,eta=total&&sps?fmt((total-step)*sps):'—';
   const teg=m.filter(r=>r.te_grad_norm!=null);
-  G('chips').innerHTML=chip('step',step.toLocaleString()+(total?' / '+total.toLocaleString():''))
+  G('chips').innerHTML=chip('step',esc(step.toLocaleString())+(total?' / '+esc(total.toLocaleString()):''))
    +chip('loss',(last.loss||0).toFixed(4))+(vals.length?chip('val',vals[vals.length-1].val_loss.toFixed(4),'v'):'')
    +(teg.length?chip('TE |∇|',teg[teg.length-1].te_grad_norm.toFixed(3),'v'):'')
    +chip('s/it',sps.toFixed(2))+chip('VRAM',(last.peak_gb||0).toFixed(1)+'G')
@@ -314,10 +329,7 @@ async function pollEval(){
  let ev;try{ev=await (await fetch('api/eval')).json();}catch(e){return;}
  if(!ev||!ev.length){return;}
  G('evalhdr').style.display='';G('evalwrap').style.display='';
- EG.forEach((g,i)=>{const key=g[0];
-  evalc.data.datasets[i].data=ev.map(r=>({x:r.step,y:key==='overall'?r.overall:(r.groups?r.groups[key]:null)}))
-   .filter(p=>p.y!=null);});
- evalc.update();
+ plot('evalc',ev.map(r=>({...r,...r.groups})),EG);
  const last=ev[ev.length-1],pf=last.per_family||{};
  const fams=Object.keys(pf).sort((a,b)=>pf[a]-pf[b]);  // worst first = what needs attention
  G('ecount').textContent=`step ${(last.step||0).toLocaleString()} · overall ${Math.round(last.overall*100)}%`
@@ -352,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
 
   def do_GET(self):
     u = urlparse(self.path)
-    path, qs = u.path, parse_qs(u.query)
+    path, qs = u.path, parse_qs(u.query, keep_blank_values=True)
     if path == "/":
       title = html.escape(os.path.basename(os.path.abspath(self.run)))
       page = _PAGE.replace("__TITLE__", title).replace("__TOTAL__", str(int(self.total)))
@@ -360,6 +372,8 @@ class Handler(BaseHTTPRequestHandler):
     elif path == "/api/metrics":
       self._send(200, json.dumps(self._metrics()))
     elif path == "/api/samples":
+      if "step" in qs and (len(qs["step"]) != 1 or not re.fullmatch(r"[0-9]{1,18}", qs["step"][0])):
+        return self._send(400, "{}")
       step = int(qs["step"][0]) if "step" in qs else None
       self._send(200, json.dumps(self._samples(step)))
     elif path == "/api/eval":
@@ -383,13 +397,14 @@ class Handler(BaseHTTPRequestHandler):
     p = os.path.join(self.run, "metrics.jsonl")
     rows = []
     if os.path.exists(p):
-      for line in open(p, encoding="utf-8"):
-        line = line.strip()
-        if line:
-          try:
-            rows.append(json.loads(line))
-          except json.JSONDecodeError:
-            pass
+      with open(p, encoding="utf-8") as stream:
+        for line in stream:
+          line = line.strip()
+          if line:
+            try:
+              rows.append(json.loads(line))
+            except json.JSONDecodeError:
+              pass
     return rows
 
   @staticmethod
@@ -413,19 +428,20 @@ class Handler(BaseHTTPRequestHandler):
     p = os.path.join(self.run, "eval_scores.jsonl")
     out = []
     if os.path.exists(p):
-      for line in open(p, encoding="utf-8"):
-        line = line.strip()
-        if not line:
-          continue
-        try:
-          r = json.loads(line)
-        except json.JSONDecodeError:
-          continue
-        groups = {"global/style": [], "structural": [], "person": [], "text": []}
-        for fam, v in (r.get("per_family") or {}).items():
-          groups[self._fam_group(fam)].append(v)
-        r["groups"] = {g: (round(sum(vs) / len(vs), 4) if vs else None) for g, vs in groups.items()}
-        out.append(r)
+      with open(p, encoding="utf-8") as stream:
+        for line in stream:
+          line = line.strip()
+          if not line:
+            continue
+          try:
+            r = json.loads(line)
+          except json.JSONDecodeError:
+            continue
+          groups = {"global/style": [], "structural": [], "person": [], "text": []}
+          for fam, v in (r.get("per_family") or {}).items():
+            groups[self._fam_group(fam)].append(v)
+          r["groups"] = {g: (round(sum(vs) / len(vs), 4) if vs else None) for g, vs in groups.items()}
+          out.append(r)
     out.sort(key=lambda r: r.get("step", 0))
     return out
 
@@ -439,7 +455,8 @@ class Handler(BaseHTTPRequestHandler):
     p = os.path.join(self._samples_root(), "prompts.json")
     if os.path.isfile(p):
       try:
-        return {str(k): v for k, v in json.load(open(p, encoding="utf-8")).items()}
+        with open(p, encoding="utf-8") as stream:
+          return {str(k): v for k, v in json.load(stream).items()}
       except Exception:
         return {}
     return {}
@@ -449,7 +466,8 @@ class Handler(BaseHTTPRequestHandler):
     p = os.path.join(self._samples_root(), "layout.json")
     if os.path.isfile(p):
       try:
-        return json.load(open(p, encoding="utf-8"))
+        with open(p, encoding="utf-8") as stream:
+          return json.load(stream)
       except Exception:
         return {}
     return {}
@@ -460,8 +478,8 @@ class Handler(BaseHTTPRequestHandler):
     return int(m.group(1)) if m else -1
 
   def _base_src(self, k):
-    p = os.path.join(self._base_root(), f"idx{k}.png")
-    return f"baseimg/{k}" if os.path.isfile(p) else None
+    p = self._safe_image(self._base_root(), f"idx{k}.png")
+    return f"baseimg/{k}" if p and os.path.isfile(p) else None
 
   def _samples(self, step=None):
     """One card per prompt for a chosen preview step (default latest). ``steps`` lists every
@@ -505,27 +523,40 @@ class Handler(BaseHTTPRequestHandler):
 
   def _safe(self, root, name):
     name = unquote(name)
-    if "/" in name or "\\" in name or ".." in name:
+    if ":" in name or "\x00" in name or "/" in name or "\\" in name or ".." in name:
       return None
-    p = os.path.join(root, name)
-    return p if os.path.isfile(p) else None
+    root = os.path.realpath(root)
+    p = os.path.realpath(os.path.join(root, name))
+    try:
+      if os.path.commonpath([root, p]) != root:
+        return None
+    except ValueError:
+      return None
+    return p if p and os.path.isfile(p) else None
+
+  def _safe_image(self, root, name):
+    p = self._safe(root, name)
+    return p if p and unquote(name).lower().endswith(_IMG_EXTS) and p.lower().endswith(_IMG_EXTS) else None
 
   def _serve_file(self, p):
     ext = os.path.splitext(p)[1].lower()
     with open(p, "rb") as f:
-      self._send(200, f.read(), "image/png" if ext == ".png" else "image/jpeg")
+      self._send(200, f.read(), {".png": "image/png", ".webp": "image/webp"}.get(ext, "image/jpeg"))
 
   def _serve_image(self, name):
-    p = self._safe(self._samples_root(), name)
+    p = self._safe_image(self._samples_root(), name)
     self._serve_file(p) if p else self._send(404, "{}")
 
   def _serve_base(self, k):
     try:
       k = int(k)
     except ValueError:
-      return self._send(404, "{}")
-    p = os.path.join(self._base_root(), f"idx{k}.png")
-    self._serve_file(p) if os.path.isfile(p) else self._send(404, "{}")
+      return self._send(400, "{}")
+    n = len(self._prompts())
+    if k < 0 or (n and k >= n):
+      return self._send(400, "{}")
+    p = self._safe_image(self._base_root(), f"idx{k}.png")
+    self._serve_file(p) if p else self._send(404, "{}")
 
   def _sheet(self, p):
     """Decode a contact sheet once per (path, mtime) and cache the PIL image, so a tall
@@ -535,7 +566,8 @@ class Handler(BaseHTTPRequestHandler):
     hit = _IMG_CACHE.get(p)
     if hit and hit[0] == mt:
       return hit[1]
-    img = Image.open(p).convert("RGB")
+    with Image.open(p) as source:
+      img = source.convert("RGB")
     _IMG_CACHE.clear()  # only ever need the most-recent sheet resident
     _IMG_CACHE[p] = (mt, img)
     return img
@@ -549,26 +581,30 @@ class Handler(BaseHTTPRequestHandler):
       name, k = rest.rsplit("/", 1)
       k = int(k)
     except ValueError:
-      return self._send(404, "{}")
-    p = self._safe(self._samples_root(), name)
+      return self._send(400, "{}")
+    n = len(self._prompts())
+    if not 0 <= k < n:
+      return self._send(400, "{}")
+    p = self._safe_image(self._samples_root(), name)
     if not p:
       return self._send(404, "{}")
     try:
-      img = self._sheet(p)
-      n = max(1, len(self._prompts()))
-      W, H = img.size
-      if self._layout().get("mode") == "edit":
-        th = H // n                       # one full-width row per example
-        box = (0, k * th, W, k * th + th)
-      else:
-        cols = _SHEET_COLS
-        rows = math.ceil(n / cols)
-        tw, th = W // cols, H // rows
-        col, row = k % cols, k // cols
-        box = (col * tw, row * th, col * tw + tw, row * th + th)
-      buf = BytesIO()
-      img.crop(box).save(buf, "PNG")
-      self._send(200, buf.getvalue(), "image/png")
+      with _IMG_LOCK:
+        img = self._sheet(p)
+        W, H = img.size
+        if self._layout().get("mode") == "edit":
+          th = H // n                       # one full-width row per example
+          box = (0, k * th, W, k * th + th)
+        else:
+          cols = _SHEET_COLS
+          rows = math.ceil(n / cols)
+          tw, th = W // cols, H // rows
+          col, row = k % cols, k // cols
+          box = (col * tw, row * th, col * tw + tw, row * th + th)
+        buf = BytesIO()
+        img.crop(box).save(buf, "PNG")
+        data = buf.getvalue()
+      self._send(200, data, "image/png")
     except Exception:
       self._send(404, "{}")
 
@@ -589,13 +625,17 @@ class Handler(BaseHTTPRequestHandler):
       name, k, c = rest.rsplit("/", 2)
       k, c = int(k), int(c)
     except ValueError:
-      return self._send(404, "{}")
-    p = self._safe(self._samples_root(), name)
-    if not p or c not in (0, 1, 2):
+      return self._send(400, "{}")
+    n = len(self._prompts())
+    if not 0 <= k < n or c not in (0, 1, 2):
+      return self._send(400, "{}")
+    p = self._safe_image(self._samples_root(), name)
+    if not p:
       return self._send(404, "{}")
     try:
-      n = max(1, len(self._prompts()))
-      self._send(200, self._crop_cell(self._sheet(p), k, n, c), "image/png")
+      with _IMG_LOCK:
+        data = self._crop_cell(self._sheet(p), k, n, c)
+      self._send(200, data, "image/png")
     except Exception:
       self._send(404, "{}")
 
@@ -606,32 +646,27 @@ class Handler(BaseHTTPRequestHandler):
       k, c = rest.rsplit("/", 1)
       k, c = int(k), int(c)
     except ValueError:
-      return self._send(404, "{}")
-    p = os.path.join(self._base_root(), f"idx{k}.png")
-    if not os.path.isfile(p) or c not in (0, 1, 2):
+      return self._send(400, "{}")
+    n = len(self._prompts())
+    if k < 0 or (n and k >= n) or c not in (0, 1, 2):
+      return self._send(400, "{}")
+    p = self._safe_image(self._base_root(), f"idx{k}.png")
+    if not p:
       return self._send(404, "{}")
     try:
-      self._send(200, self._crop_cell(self._sheet(p), 0, 1, c), "image/png")
+      with _IMG_LOCK:
+        data = self._crop_cell(self._sheet(p), 0, 1, c)
+      self._send(200, data, "image/png")
     except Exception:
       self._send(404, "{}")
 
   @staticmethod
   def _card_font(size):
-    f = _FONT_CACHE.get(size)
-    if f is None:
-      from PIL import ImageFont
-      for cand in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                   "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-                   "DejaVuSans.ttf"):
-        try:
-          f = ImageFont.truetype(cand, size)
-          break
-        except Exception:
-          continue
-      if f is None:
-        f = ImageFont.load_default()
-      _FONT_CACHE[size] = f
-    return f
+    from fonts import preview_font
+    with _FONT_LOCK:
+      if size not in _FONT_CACHE:
+        _FONT_CACHE[size] = preview_font(size)
+      return _FONT_CACHE[size]
 
   def _compose_card(self, sheet, base, k, n, prompt, step):
     """One example -> a single image: wrapped prompt on top, then a 2x2 of labelled tiles
@@ -696,23 +731,27 @@ class Handler(BaseHTTPRequestHandler):
       d.rectangle([x, y + LBL_H, x + T, y + LBL_H + T], outline=(60, 62, 68), width=1)
     return canvas
 
-  def _ensure_cards(self, name, p):
+  def _ensure_cards(self, name, p, index):
     """Build + cache the composed card PNGs for every example of sheet ``p`` (one decode of the
     big step sheet for the whole gallery). No-op if already built for this (path, mtime)."""
     from PIL import Image
     key = (p, os.path.getmtime(p))
     with _CARD_LOCK:
       if _CARD_CACHE.get("_key") == key:
-        return
+        return _CARD_CACHE.get(index)
       prompts = self._prompts()
       n = max(1, len(prompts))
       step = self._stepof(name)
       broot = self._base_root()
-      sheet = Image.open(p).convert("RGB")
+      with Image.open(p) as source:
+        sheet = source.convert("RGB")
       cards = {"_key": key}
       for k in range(n):
-        bp = os.path.join(broot, f"idx{k}.png")
-        base = Image.open(bp).convert("RGB") if os.path.isfile(bp) else None
+        bp = self._safe_image(broot, f"idx{k}.png")
+        base = None
+        if bp:
+          with Image.open(bp) as source:
+            base = source.convert("RGB")
         buf = BytesIO()
         self._compose_card(sheet, base, k, n, prompts.get(str(k), ""), step).save(buf, "PNG")
         cards[k] = buf.getvalue()
@@ -721,6 +760,7 @@ class Handler(BaseHTTPRequestHandler):
       sheet.close()
       _CARD_CACHE.clear()
       _CARD_CACHE.update(cards)
+      return _CARD_CACHE.get(index)
 
   def _serve_card(self, rest):
     """/card/<sheet>/<k> -> one composed image (prompt + 2x2 labelled tiles) for example k."""
@@ -728,13 +768,15 @@ class Handler(BaseHTTPRequestHandler):
       name, k = rest.rsplit("/", 1)
       k = int(k)
     except ValueError:
-      return self._send(404, "{}")
-    p = self._safe(self._samples_root(), name)
+      return self._send(400, "{}")
+    n = len(self._prompts())
+    if not 0 <= k < n:
+      return self._send(400, "{}")
+    p = self._safe_image(self._samples_root(), name)
     if not p:
       return self._send(404, "{}")
     try:
-      self._ensure_cards(name, p)
-      data = _CARD_CACHE.get(k)
+      data = self._ensure_cards(name, p, k)
       self._send(200, data, "image/png") if data else self._send(404, "{}")
     except Exception:
       self._send(404, "{}")
@@ -747,14 +789,14 @@ def main():
   ap.add_argument("--base-dir", default=None, help="per-prompt base tiles (idxK.png) for base/preview toggle")
   ap.add_argument("--total", type=int, default=0, help="total steps (progress/ETA; auto from metrics 'total')")
   ap.add_argument("--port", type=int, default=8080)
-  ap.add_argument("--host", default="0.0.0.0")
+  ap.add_argument("--host", default="127.0.0.1")
   args = ap.parse_args()
   Handler.run = args.run
   Handler.samples_dir = args.samples_dir
   Handler.base_dir = args.base_dir
   Handler.total = args.total
   srv = ThreadingHTTPServer((args.host, args.port), Handler)
-  print(f"[dashboard] {args.run} -> http://{args.host}:{args.port}  (Ctrl-C to stop)", flush=True)
+  print(f"[dashboard] {args.run} -> {args.host}:{args.port}  (Ctrl-C to stop)", flush=True)
   try:
     srv.serve_forever()
   except KeyboardInterrupt:

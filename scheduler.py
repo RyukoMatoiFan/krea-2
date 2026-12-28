@@ -52,10 +52,11 @@ class KreaShiftSchedule:
     sigma: float = SHIFT_SIGMA
 
     def __call__(self, t: torch.Tensor) -> torch.Tensor:
+        original = t
         t = t.to(torch.float64).clamp(1e-6, 1.0 - 1e-6)
         em = math.exp(self.mu)
         out = em / (em + (1.0 / t - 1.0) ** self.sigma)
-        return out.to(torch.float32)
+        return torch.where((original == 0) | (original == 1), original, out).float()
 
 
 def get_schedule_for_seqlen(image_seq_len: int, sigma: float = SHIFT_SIGMA, **kw) -> KreaShiftSchedule:

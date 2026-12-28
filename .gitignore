@@ -6,3 +6,12 @@ __pycache__/
 .DS_Store
 
 user/
+runs/
+.pytest_cache/
+.ruff_cache/
+.agents/
+.tmp_hook_payload.json
+STATE.md
+STATE_ARCHIVE.md
+STATE_TRACE.md
+HANDOFF.md

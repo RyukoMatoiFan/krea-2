@@ -18,6 +18,7 @@ rather than a biased prefix.
 from __future__ import annotations
 
 import argparse
+from data_io import atomic_output
 import csv
 import multiprocessing as mp
 import os
@@ -63,6 +64,8 @@ def process(job) -> tuple:
     if sp is None:
         return ("missing", 0, 0, 0)
     src_txt = os.path.splitext(sp)[0] + ".txt"
+    if os.path.exists(op) and not os.path.exists(src_txt):
+        return ("skip", 0, 0, 0)
     os.makedirs(od, exist_ok=True)
     try:
         with Image.open(sp) as im:
@@ -96,11 +99,13 @@ def process(job) -> tuple:
             if scale < 1.0:
                 im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))),
                                Image.LANCZOS)
-            im.save(op, "WEBP", quality=quality, method=4)
+            with atomic_output(op) as tmp:
+                im.save(tmp, "WEBP", quality=quality, method=4)
     except Exception as e:
         return ("error:" + type(e).__name__, 0, 0, 0)
     if os.path.exists(src_txt):
-        shutil.copyfile(src_txt, tp)
+        with atomic_output(tp) as tmp:
+            shutil.copyfile(src_txt, tmp)
     return ("ok", os.path.getsize(sp), os.path.getsize(op), capped)
 
 

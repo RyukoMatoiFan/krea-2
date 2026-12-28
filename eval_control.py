@@ -146,7 +146,7 @@ class BestTracker:
         self.mode = "min" if str(mode).lower().startswith("min") else "max"
         # Multi-criterion selection. A scalar score is wrapped as {"score": v} so the scalar path is
         # unchanged; `criteria` then defaults to a single entry using `mode`.
-        self.criteria = list(criteria) if criteria else [("score", self.mode, 0.0)]
+        self.criteria = list(criteria) if criteria else [("score", self.mode, float(min_delta))]
         self.guardrails = list(guardrails or [])
         self.min_delta = float(min_delta)
         self.patience = int(patience)
@@ -209,8 +209,8 @@ class BestTracker:
             for e in self.entries:
                 if int(e["step"]) > step:
                     self._remove(e["step"])
-            self.entries = kept
-            self.best_value = (min(kept, key=self._rank_key)["value"] if kept else None)
+            self.entries = self._rank(kept)
+            self.best_value = self._entry_value(self.entries[0]) if kept else None
         # ALWAYS reset patience on resume, even when no top-N entry was dropped: a future non-improving
         # eval increments since_improved without ever entering the top-N `entries`, so the entry-diff
         # above cannot see it. Restarting patience from the resume point is conservative (it can only
@@ -223,10 +223,11 @@ class BestTracker:
     @staticmethod
     def _as_scores(value):
         """Accept a scalar or a dict of named metrics; normalise to a dict."""
-        if isinstance(value, dict):
-            return {k: float(v) for k, v in value.items()
-                    if isinstance(v, (int, float)) and math.isfinite(float(v))}
-        return {"score": float(value)}
+        values = value if isinstance(value, dict) else {"score": value}
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+               for v in values.values()):
+            return {}
+        return {k: float(v) for k, v in values.items()}
 
     def passes_guardrails(self, scores):
         """A checkpoint failing ANY guardrail is ineligible to be 'best', however good its ranks."""
@@ -241,17 +242,16 @@ class BestTracker:
     def _better(self, a, b):
         """Lexicographic comparison of two score dicts (or scalars). ``b=None`` -> True.
 
-        The FIRST criterion must improve by more than ``min_delta`` to count; later criteria only
+        Explicit criteria use their own tolerance. Later criteria only
         break ties, where a tie is 'within that criterion's tie tolerance'.
         """
         if b is None:
             return True
         sa, sb = self._as_scores(a), self._as_scores(b)
-        for i, (name, mode, tol) in enumerate(self.criteria):
+        for name, mode, delta in self.criteria:
             va, vb = sa.get(name), sb.get(name)
             if va is None or vb is None:
                 continue
-            delta = self.min_delta if i == 0 else tol
             if mode == "max":
                 if va > vb + delta:
                     return True
@@ -265,11 +265,39 @@ class BestTracker:
             # within tolerance -> tied on this criterion, fall through to the next
         return False
 
-    def _rank_key(self, e):
-        """Sort key implementing the same lexicographic order (best first)."""
-        s = self._as_scores(e.get("scores", e.get("value")))
-        return tuple((-s.get(n, float("-inf")) if m == "max" else s.get(n, float("inf")))
-                     for n, m, _ in self.criteria)
+    @staticmethod
+    def _entry_value(entry):
+        scores = entry.get("scores")
+        if scores:
+            return scores["score"] if scores.keys() == {"score"} else scores
+        return entry["value"]
+
+    def _rank(self, entries):
+        """Rank each tolerance band relative to its best raw score, avoiding chained ties."""
+        def raw_key(entry):
+            scores = self._as_scores(self._entry_value(entry))
+            return tuple(-scores[n] if mode == "max" else scores[n]
+                         for n, mode, _ in self.criteria) + (entry["step"],)
+
+        def rank_band(items, k):
+            items.sort(key=lambda item: item[0][k])
+            if k == len(self.criteria) - 1:
+                return items
+            delta = self.criteria[k][2]
+            ranked = []
+            start = 0
+            while start < len(items):
+                head = items[start][0][k]
+                end = start + 1
+                while end < len(items) and items[end][0][k] - head <= delta:
+                    end += 1
+                ranked.extend(rank_band(items[start:end], k + 1))
+                start = end
+            return ranked
+
+        # Stable sorts preserve the exact lexicographic order for remaining ties.
+        items = sorted(((raw_key(e), e) for e in entries), key=lambda item: item[0])
+        return [entry for _, entry in rank_band(items, 0)]
 
     # -- main API ---------------------------------------------------------- #
     def update(self, step, value, save_fn=None):
@@ -283,18 +311,8 @@ class BestTracker:
         checkpoint, and every later comparison against NaN is False, so patience would climb forever
         and trigger a spurious early stop on a multi-day run.
         """
-        scores = self._as_scores(value) if isinstance(value, dict) else None
-        if scores is None:
-            try:
-                value = float(value)
-            except (TypeError, ValueError):
-                value = float("nan")
-            if not math.isfinite(value):
-                return {"improved": False, "saved_best": False, "should_stop": False,
-                        "invalid": True, "best_value": self.best_value,
-                        "since_improved": self.since_improved}
-            scores = {"score": value}
-        elif not scores:
+        scores = self._as_scores(value)
+        if not scores or any(name not in scores for name, _, _ in self.criteria):
             return {"improved": False, "saved_best": False, "should_stop": False,
                     "invalid": True, "best_value": self.best_value,
                     "since_improved": self.since_improved}
@@ -321,8 +339,8 @@ class BestTracker:
             # Drop any prior entry for this step (a replayed/resumed step must not appear twice and
             # then occupy two of the keep-N slots with the same checkpoint).
             cand = [e for e in self.entries if int(e["step"]) != int(step)]
-            cand.append({"step": int(step), "value": scores.get("score", 0.0), "scores": scores})
-            cand.sort(key=self._rank_key)
+            cand.append({"step": int(step), "value": scores[self.criteria[0][0]], "scores": scores})
+            cand = self._rank(cand)
             kept = cand[: self.keep]
             if any(e["step"] == int(step) for e in kept):
                 save_fn(f"step{int(step):06d}")
@@ -348,16 +366,10 @@ class BestTracker:
                     pass
 
     def summary(self):
-        """Report the TRUE best (from the retained entries), not the patience reference.
-
-        These differ on purpose: ``best_value`` here is the best score actually seen, while
-        ``patience_ref`` only advances on gains larger than ``min_delta`` (so sub-delta noise cannot
-        keep resetting the counter). Reporting the reference as "best" would print a worse number
-        than the checkpoint we actually kept.
-        """
-        best = min(self.entries, key=self._rank_key) if self.entries else None
+        """Report retained scores, including named criteria from older snapshots."""
+        ranked = self._rank(self.entries)
+        best = ranked[0] if ranked else None
         return {"best_step": best["step"] if best else None,
-                "best_value": best["value"] if best else self.best_value,
+                "best_value": self._entry_value(best) if best else self.best_value,
                 "patience_ref": self.best_value,
-                "kept": [(e["step"], round(e["value"], 5)) for e in
-                         sorted(self.entries, key=self._rank_key)]}
+                "kept": [(e["step"], self._entry_value(e)) for e in ranked]}

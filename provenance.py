@@ -45,7 +45,7 @@ def code_hashes(root=None):
         if not f:
             continue
         f = os.path.abspath(f)
-        if f.startswith(root + os.sep) and f.endswith(".py"):
+        if os.path.normcase(f).startswith(os.path.normcase(root + os.sep)) and f.lower().endswith(".py"):
             sha = _file_sha(f)
             if sha:
                 out[os.path.relpath(f, root).replace("\\", "/")] = sha[:16]
@@ -69,7 +69,7 @@ def build_manifest(cfg, *, extra=None, root=None):
     import torch
 
     codes = code_hashes(root)
-    data = extra or {}
+    data = _asdict(extra or {})
     digest = hashlib.sha256(
         json.dumps(
             {"code": codes, "config": _asdict(cfg), "data": _asdict(data)},
@@ -78,6 +78,8 @@ def build_manifest(cfg, *, extra=None, root=None):
     ).hexdigest()[:16]
 
     env = {"python": sys.version.split()[0], "platform": platform.platform(),
+           "cuda": torch.version.cuda, "hip": torch.version.hip,
+           "allow_tf32": torch.backends.cuda.matmul.allow_tf32,
            "torch": getattr(torch, "__version__", "?")}
     try:
         import transformers
@@ -85,7 +87,8 @@ def build_manifest(cfg, *, extra=None, root=None):
     except Exception:
         pass
     if torch.cuda.is_available():
-        env["gpu"] = torch.cuda.get_device_name(0)
+        env["gpu_index"] = torch.cuda.current_device()
+        env["gpu"] = torch.cuda.get_device_name(env["gpu_index"])
         env["cuda_visible_devices"] = os.environ.get("CUDA_VISIBLE_DEVICES", "")
 
     man = {"digest": digest, "config": _asdict(cfg), "code": codes, "env": env}
